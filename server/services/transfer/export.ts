@@ -306,7 +306,14 @@ async function runExport(
       say(`앱 ${a.slug} 폴더 묶는 중...`);
       const dir = appDir(a.slug);
       if (fs.existsSync(dir)) {
-        await run('tar', ['-czf', out, '--exclude=node_modules', '--exclude=.venv', '--exclude=__pycache__', '-C', dir, '.']);
+        // 복사 모드에선 앱이 돌고 있어 묶는 사이 파일이 바뀔 수 있다. tar 는 그때 1 로 끝나므로 1 까지는 성공으로 본다
+        const r = await run(
+          'tar',
+          ['-czf', out, '--warning=no-file-changed', '--ignore-failed-read', '--exclude=node_modules', '--exclude=.venv', '--exclude=__pycache__', '-C', dir, '.'],
+          { allowFail: true, timeoutMs: 3 * 3600_000 },
+        );
+        if (r.code > 1) throw new Error(`앱 ${a.slug} 폴더를 묶지 못했습니다 (tar ${r.code}): ${r.stderr.trim().slice(0, 500)}`);
+        if (r.code === 1) say(`앱 ${a.slug}: 묶는 사이 바뀐 파일이 있습니다. 데이터가 꼭 맞아야 하면 옮기기 모드를 쓰세요`);
       } else {
         await run('tar', ['-czf', out, '-T', '/dev/null']);
       }
