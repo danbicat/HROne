@@ -34,11 +34,12 @@ import * as redis from './redis.ts';
 export * from './common.ts';
 export const dbLock = new KeyedMutex();
 
-async function allocateDbPort(type: DbType) {
+/** 비어 있는 포트를 고른다. taken 은 이번 작업에서 이미 정해 둔 포트 */
+export async function allocateDbPort(type: DbType, taken: ReadonlySet<number> = new Set()) {
   const used = usedPorts();
   const listening = await listeningPorts();
   const start = DEFAULT_PORTS[type];
-  for (let p = start; p < start + 200; p++) if (!used.has(p) && !listening.has(p)) return p;
+  for (let p = start; p < start + 200; p++) if (!used.has(p) && !listening.has(p) && !taken.has(p)) return p;
   throw new HttpError(409, '사용 가능한 포트가 없습니다');
 }
 
@@ -114,18 +115,21 @@ export async function createDatabase(input: CreateDbInput, actor: Actor) {
 /** 설치 + 초기화 (재시도 가능) */
 export function initialize(slug: string) {
   const db = getDb(slug);
-  return startJob('db-init', slug, `${db.type === 'mariadb' ? 'MariaDB' : 'Redis'} ${db.name} 준비`, (log) =>
-    dbLock.run(slug, async () => {
-      const cur = getDb(slug);
-      const s = dbSecrets(slug);
-      if (cur.type === 'mariadb') await maria.init(cur, s, log);
-      else await redis.init(cur, s, log);
-      await systemd.setEnabled(unitOf(slug), cur.config.autostart);
-      q.run('UPDATE databases SET initialized = 1, updated_at = ? WHERE slug = ?', now(), slug);
-      log('준비 완료');
-      bus.publish('databases', { slug });
-    }),
-  );
+  return startJob('db-init', slug, `${db.type === 'mariadb' ? 'MariaDB' : 'Redis'} ${db.name} 준비`, (log) => initializeNow(slug, log));
+}
+
+/** 설치 + 초기화 본문. 작업으로 감싸지 않고 바로 실행한다 (가져오기처럼 다른 작업 안에서 쓸 때) */
+export async function initializeNow(slug: string, log: (line: string) => void) {
+  return dbLock.run(slug, async () => {
+    const cur = getDb(slug);
+    const s = dbSecrets(slug);
+    if (cur.type === 'mariadb') await maria.init(cur, s, log);
+    else await redis.init(cur, s, log);
+    await systemd.setEnabled(unitOf(slug), cur.config.autostart);
+    q.run('UPDATE databases SET initialized = 1, updated_at = ? WHERE slug = ?', now(), slug);
+    log('준비 완료');
+    bus.publish('databases', { slug });
+  });
 }
 
 export async function writeRuntime(db: Db) {
