@@ -514,7 +514,8 @@ function ReceiveCard({ me, reload }: { me: Me; reload: () => void }) {
             <div className="card overflow-hidden">
               {plan.items.map((it, i) => {
                 const k = renameKey(it.kind, it.from);
-                const bad = plan.errors.some((e) => e.includes(it.to));
+                // 'shop' 이 'shop2' 오류에 걸리지 않게 낱말 단위로 맞춘다
+                const bad = plan.errors.some((e) => e.split(/[\s:]+/).includes(it.to));
                 return (
                   <div key={k} className={cx('px-4 py-3 sm:px-5', i > 0 && 'hairline-t')}>
                     <div className="flex items-center gap-3">
@@ -526,7 +527,7 @@ function ReceiveCard({ me, reload }: { me: Me; reload: () => void }) {
                       {it.kind === 'db' && it.dbType && <Badge tone="gray">{DB_LABEL[it.dbType]}</Badge>}
                     </div>
                     <input
-                      className={cx('input mono mt-2.5 w-full', bad && 'border-bad')}
+                      className="input mono mt-2.5 w-full"
                       aria-label={`${it.name} 새 ID`}
                       aria-invalid={bad}
                       value={renames[k] ?? it.to}

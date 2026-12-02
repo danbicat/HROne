@@ -2437,14 +2437,14 @@ function xferInspect(renames: Record<string, string>, base: string) {
   const items: Body[] = [];
   for (const a of summary.apps as Body[]) {
     const to = rn('app', a.slug);
-    if (apps.some((x) => x.slug === to)) errors.push(`앱 ${to} 가 이미 있습니다. 다른 ID 를 정하세요`);
+    if (apps.some((x) => x.slug === to)) errors.push(`앱 ID ${to} 가 이미 있습니다. 다른 ID 를 정하세요`);
     const portChanged = a.port !== null && usedPorts.has(a.port);
     items.push({ kind: 'app', from: a.slug, to, name: a.name, conflict: apps.some((x) => x.slug === a.slug), port: portChanged ? null : a.port, portChanged });
     if (a.usesGlobalToken) warnings.push(`앱 ${to} 는 이 서버의 전역 GitHub 토큰을 씁니다. 받는 서버에도 토큰이 있어야 합니다`);
   }
   for (const d of summary.dbs as Body[]) {
     const to = rn('db', d.slug);
-    if (dbs.some((x) => x.slug === to)) errors.push(`DB ${to} 가 이미 있습니다. 다른 ID 를 정하세요`);
+    if (dbs.some((x) => x.slug === to)) errors.push(`DB ID ${to} 가 이미 있습니다. 다른 ID 를 정하세요`);
     items.push({ kind: 'db', from: d.slug, to, name: d.name, dbType: d.type, conflict: dbs.some((x) => x.slug === d.slug), port: d.port, portChanged: false, bind: 'local', bindChanged: d.bind !== 'local' });
   }
   const links: Body[] = [];
