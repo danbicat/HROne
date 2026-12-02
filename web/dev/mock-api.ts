@@ -2316,6 +2316,253 @@ server.post('/api/databases/:slug/terminate', async (req) => {
 });
 server.get('/api/databases/:slug/backups', async (req) => backups.filter((b) => b.kind === 'database' && b.target_slug === P(req).slug).sort((a, b) => b.created_at - a.created_at));
 
+// ----- 옮기기 (서버 간 이전, docs/TRANSFER.md §5 #1–#7) -----
+
+interface XferRow {
+  id: number;
+  direction: 'out' | 'in';
+  status: 'building' | 'ready' | 'sent' | 'completed' | 'failed' | 'expired' | 'running' | 'done';
+  mode: 'move' | 'copy';
+  size: number;
+  summary: Body | null;
+  peer: string | null;
+  result: Body | null;
+  error: string | null;
+  createdBy: string | null;
+  createdAt: number;
+  expiresAt: number | null;
+  finishedAt: number | null;
+  code: string | null;
+}
+const transfers: XferRow[] = [];
+let transferSeq = 0;
+let transferBusy = false;
+let importBusy = false;
+const XFER_CODE = 'HRX1.aHR0cDovLzEwMC4xMDAuMS4xOjc3MDB8YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZg';
+const listArg = (s: unknown) => String(s ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+
+function xferSummaryOf(appSlugs: string[], dbSlugs: string[], mode: 'move' | 'copy'): Body {
+  const apps = appSlugs.map((slug) => {
+    const a = getApp(slug);
+    return {
+      slug,
+      name: a.name,
+      runtime: a.config.runtime,
+      repoUrl: a.config.repoUrl,
+      branch: a.config.branch,
+      port: a.config.port,
+      publicUrl: a.config.publicUrl ?? '',
+      auth: a.config.auth,
+      usesGlobalToken: a.config.auth === 'token' && !a.secrets.gitTokenSet,
+      links: a.links.map((l) => ({ db: l.db, prefix: l.prefix, dbType: dbs.find((d) => d.slug === l.db)?.type ?? 'mariadb' })),
+      size: 40 * MB,
+    };
+  });
+  const dbList = dbSlugs.map((slug) => {
+    const d = getDb(slug);
+    return { slug, name: d.name, type: d.type, port: d.config.port, bind: d.config.bind, size: 120 * MB };
+  });
+  return { format: 1, createdAt: Date.now(), source: { hostname: 'hrone-main', version: '1.4.0' }, mode, bundleSize: (apps.length * 40 + dbList.length * 120) * MB, dbs: dbList, apps };
+}
+
+function transferView(t: XferRow) {
+  const s = t.summary;
+  const hasItems = !!s && (s.apps.length > 0 || s.dbs.length > 0);
+  return {
+    ...t,
+    code: t.direction === 'out' && (t.status === 'ready' || t.status === 'sent') ? t.code : null,
+    canRestartSource: t.direction === 'out' && t.mode === 'move' && hasItems && t.status !== 'building',
+  };
+}
+
+function checkXferCode(b: Body) {
+  const code = String(b.code ?? '').trim();
+  if (code.endsWith('.expired')) throw new HttpError(400, '이전 코드가 틀렸거나 만료되었습니다');
+  if (!/^HRX1\.[A-Za-z0-9_-]{40,}$/.test(code)) throw new HttpError(400, '이전 코드 형식이 아닙니다');
+  let base = 'http://100.100.1.1:7700';
+  if (b.address !== undefined && String(b.address).trim() !== '') {
+    const a = String(b.address).trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//.test(a)) throw new HttpError(400, '주소는 http:// 또는 https:// 로 시작해야 합니다');
+    base = a;
+  }
+  return { code, base };
+}
+
+/** 가짜 계획: 이름이 같은 앱은 충돌, 포트는 기존 앱 포트와 겹치면 새로 배정, 이름을 바꾸면 충돌이 풀린다 */
+function xferInspect(renames: Record<string, string>, base: string) {
+  const takenPort = apps.map((a) => a.config.port).find((p) => p) ?? 3000;
+  const summary: Body = {
+    format: 1,
+    createdAt: Date.now() - 5 * MIN,
+    source: { hostname: 'hrone-old', version: '1.3.2' },
+    mode: 'move',
+    bundleSize: 96 * MB,
+    dbs: [{ slug: 'bundle-db', name: '묶음 DB', type: 'mariadb', port: 3399, bind: 'all', size: 50 * MB }],
+    apps: [
+      {
+        slug: 'shop',
+        name: '쇼핑몰',
+        runtime: 'node',
+        repoUrl: 'https://github.com/example/shop',
+        branch: 'main',
+        port: takenPort,
+        publicUrl: '',
+        auth: 'token',
+        usesGlobalToken: true,
+        links: [
+          { db: 'bundle-db', prefix: '', dbType: 'mariadb' },
+          { db: 'legacy-db', prefix: '', dbType: 'mariadb' },
+        ],
+        size: 40 * MB,
+      },
+      {
+        slug: 'landing',
+        name: '랜딩',
+        runtime: 'python',
+        repoUrl: 'https://github.com/example/landing',
+        branch: 'main',
+        port: 8001,
+        publicUrl: '',
+        auth: 'none',
+        usesGlobalToken: false,
+        links: [{ db: 'store-db', prefix: '', dbType: 'mariadb' }],
+        size: 6 * MB,
+      },
+    ],
+  };
+  const rn = (kind: string, from: string) => renames[`${kind}:${from}`] ?? from;
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const usedPorts = new Set<number>([...apps.map((a) => a.config.port), ...dbs.map((d) => d.config.port)].filter((p): p is number => typeof p === 'number'));
+  const items: Body[] = [];
+  for (const a of summary.apps as Body[]) {
+    const to = rn('app', a.slug);
+    if (apps.some((x) => x.slug === to)) errors.push(`앱 ${to} 가 이미 있습니다. 다른 ID 를 정하세요`);
+    const portChanged = a.port !== null && usedPorts.has(a.port);
+    items.push({ kind: 'app', from: a.slug, to, name: a.name, conflict: apps.some((x) => x.slug === a.slug), port: portChanged ? null : a.port, portChanged });
+    if (a.usesGlobalToken) warnings.push(`앱 ${to} 는 이 서버의 전역 GitHub 토큰을 씁니다. 받는 서버에도 토큰이 있어야 합니다`);
+  }
+  for (const d of summary.dbs as Body[]) {
+    const to = rn('db', d.slug);
+    if (dbs.some((x) => x.slug === to)) errors.push(`DB ${to} 가 이미 있습니다. 다른 ID 를 정하세요`);
+    items.push({ kind: 'db', from: d.slug, to, name: d.name, dbType: d.type, conflict: dbs.some((x) => x.slug === d.slug), port: d.port, portChanged: false, bind: 'local', bindChanged: d.bind !== 'local' });
+  }
+  const links: Body[] = [];
+  for (const a of summary.apps as Body[]) {
+    for (const l of a.links as Body[]) {
+      const inBundle = (summary.dbs as Body[]).some((d) => d.slug === l.db);
+      const local = dbs.some((x) => x.slug === l.db);
+      const via = inBundle ? 'bundle' : local ? 'local' : 'missing';
+      if (via === 'missing') warnings.push(`앱 ${rn('app', a.slug)} 의 DB ${l.db} 는 이 묶음에도 이 서버에도 없습니다. 연결 없이 가져옵니다`);
+      links.push({ app: rn('app', a.slug), db: inBundle ? rn('db', l.db) : l.db, prefix: l.prefix, via });
+    }
+  }
+  return { summary, plan: { items, links, warnings, errors }, baseUrl: base };
+}
+
+server.get('/api/transfers', async () => ({ items: transfers.slice().sort((a, b) => b.id - a.id).slice(0, 100).map(transferView) }));
+
+server.get('/api/transfers/export-preview', async (req) => {
+  const apps = listArg(Q(req).apps);
+  const dbSel = listArg(Q(req).dbs);
+  apps.forEach(getApp);
+  dbSel.forEach(getDb);
+  const suggestDbs = [...new Set(apps.flatMap((s) => getApp(s).links.map((l) => l.db)))].filter((d) => !dbSel.includes(d));
+  const warnings: string[] = [];
+  for (const d of dbSel) for (const a of linksForDb(getDb(d))) if (!apps.includes(a.slug)) warnings.push(`DB ${d} 는 함께 옮기지 않는 앱 ${a.slug} 도 쓰고 있어, 옮기기 모드에서도 원본 DB 는 켜 둡니다`);
+  for (const s of apps) {
+    const a = getApp(s);
+    if (a.config.auth === 'token' && !a.secrets.gitTokenSet) warnings.push(`앱 ${s} 는 이 서버의 전역 GitHub 토큰을 씁니다. 받는 서버에도 토큰이 있어야 합니다`);
+  }
+  return { suggestDbs, warnings };
+});
+
+server.post('/api/transfers/export', async (req) => {
+  const b = B(req);
+  const apps2 = Array.isArray(b.apps) ? b.apps.map(String) : [];
+  const dbSel = Array.isArray(b.dbs) ? b.dbs.map(String) : [];
+  if (!apps2.length && !dbSel.length) throw new HttpError(400, '옮길 앱이나 DB 를 하나 이상 고르세요');
+  if (b.mode !== 'move' && b.mode !== 'copy') throw new HttpError(400, 'mode 는 move 또는 copy');
+  if (!b.password) throw new HttpError(403, '비밀번호가 올바르지 않습니다');
+  apps2.forEach(getApp);
+  for (const s of dbSel) {
+    const d = getDb(s);
+    if (!d.initialized) throw new HttpError(409, `DB ${s} 가 아직 준비되지 않았습니다`);
+    if (d.desired_state !== 'running') throw new HttpError(409, `DB ${s} 가 꺼져 있어 데이터를 꺼낼 수 없습니다. 먼저 시작하세요`);
+  }
+  if (transferBusy) throw new HttpError(409, '이미 보내기를 준비하고 있습니다');
+  transferBusy = true;
+  const id = ++transferSeq;
+  const row: XferRow = { id, direction: 'out', status: 'building', mode: b.mode, size: 0, summary: null, peer: null, result: null, error: null, createdBy: 'admin', createdAt: Date.now(), expiresAt: null, finishedAt: null, code: null };
+  transfers.push(row);
+  refresh('transfers');
+  const job = startJob('transfer-export', `#${id}`, '보내기 준비', ['원본 상태 저장...', 'DB 백업 중...', '앱 묶는 중...', '파일 묶는 중...', '이전 코드 만드는 중...'], { transferId: id }, () => {
+    const summary = xferSummaryOf(apps2, dbSel, b.mode);
+    Object.assign(row, { status: 'ready', summary, size: summary.bundleSize, code: XFER_CODE.slice(0, 5) + Buffer.from(`http://100.100.1.1:7700|${id}`).toString('base64url') + hex(16), expiresAt: Date.now() + 24 * HOUR, finishedAt: Date.now() });
+    transferBusy = false;
+    refresh('transfers');
+  });
+  audit('transfer.export', `#${id}`);
+  return { id, jobId: job.id };
+});
+
+server.delete('/api/transfers/:id', async (req) => {
+  const i = transfers.findIndex((t) => t.id === Number(P(req).id));
+  if (i < 0) throw new HttpError(404, '이전 기록을 찾을 수 없습니다');
+  const t = transfers[i]!;
+  if (t.status === 'building' || t.status === 'running') throw new HttpError(409, '진행 중에는 지울 수 없습니다');
+  transfers.splice(i, 1);
+  refresh('transfers');
+  return { ok: true };
+});
+
+server.post('/api/transfers/:id/restart-source', async (req) => {
+  const t = transfers.find((x) => x.id === Number(P(req).id));
+  if (!t) throw new HttpError(404, '이전 기록을 찾을 수 없습니다');
+  if (t.mode !== 'move' || t.direction !== 'out') throw new HttpError(400, '옮기기 모드로 보낸 기록이 아닙니다');
+  const started = t.summary ? [...(t.summary.apps as Body[]).map((a) => a.slug), ...(t.summary.dbs as Body[]).map((d) => d.slug)] : [];
+  return { ok: true, started };
+});
+
+server.post('/api/transfers/inspect', async (req) => {
+  const b = B(req);
+  const { base } = checkXferCode(b);
+  return xferInspect((b.renames ?? {}) as Record<string, string>, base);
+});
+
+server.post('/api/transfers/import', async (req) => {
+  const b = B(req);
+  const { base } = checkXferCode(b);
+  if (!b.password) throw new HttpError(403, '비밀번호가 올바르지 않습니다');
+  if (importBusy) throw new HttpError(409, '이미 가져오기가 진행 중입니다');
+  const { summary, plan } = xferInspect((b.renames ?? {}) as Record<string, string>, base);
+  if (plan.errors.length) throw new HttpError(409, plan.errors.join(' / '));
+  importBusy = true;
+  const id = ++transferSeq;
+  const row: XferRow = { id, direction: 'in', status: 'running', mode: summary.mode, size: summary.bundleSize, summary, peer: base, result: null, error: null, createdBy: 'admin', createdAt: Date.now(), expiresAt: null, finishedAt: null, code: null };
+  transfers.push(row);
+  refresh('transfers');
+  const job = startJob('transfer-import', `#${id}`, '가져오기', ['이전 코드 확인...', '묶음 받는 중 (100%)', '묶음 풀고 검사...', 'DB 복원...', '앱 배치...'], { transferId: id }, () => {
+    Object.assign(row, {
+      status: 'done',
+      finishedAt: Date.now(),
+      result: { items: (plan.items as Body[]).map((i) => ({ kind: i.kind, from: i.from, to: i.to })), warnings: ['앱 ' + (plan.items as Body[])[0]!.to + ' 의 GitHub 토큰이 없어 첫 배포는 멈춰 있습니다'] },
+    });
+    importBusy = false;
+    refresh('transfers');
+  });
+  audit('transfer.import', `#${id}`);
+  return { id, jobId: job.id };
+});
+
+// 예시 기록 (화면 상태 확인용)
+transfers.push(
+  { id: 1, direction: 'out', status: 'completed', mode: 'move', size: 52 * MB, summary: xferSummaryOf(['hrbot'], ['hrbot-db'], 'move'), peer: '100.100.1.7', result: null, error: null, createdBy: 'admin', createdAt: NOW - 3 * HOUR, expiresAt: null, finishedAt: NOW - 2 * HOUR, code: null },
+  { id: 2, direction: 'out', status: 'ready', mode: 'copy', size: 80 * MB, summary: xferSummaryOf(['forms'], ['forms-db'], 'copy'), peer: null, result: null, error: null, createdBy: 'admin', createdAt: NOW - 30 * MIN, expiresAt: NOW + 20 * HOUR, finishedAt: NOW - 29 * MIN, code: XFER_CODE },
+  { id: 3, direction: 'in', status: 'done', mode: 'move', size: 130 * MB, summary: xferSummaryOf(['ticket'], ['ticket-db'], 'move'), peer: 'http://100.100.1.1:7700', result: { items: [{ kind: 'app', from: 'ticket', to: 'ticket' }, { kind: 'db', from: 'ticket-db', to: 'ticket-db2' }], warnings: ['앱 ticket 는 이 서버의 전역 GitHub 토큰을 씁니다. 받는 서버에도 토큰이 있어야 합니다'] }, error: null, createdBy: 'admin', createdAt: NOW - 26 * HOUR, expiresAt: null, finishedAt: NOW - 25 * HOUR, code: null },
+);
+transferSeq = 3;
+
 // 웹후크 (UI 는 부르지 않지만 404 로그를 줄인다)
 server.post('/api/hooks/github/:slug', async () => ({ ok: true, pong: true }));
 

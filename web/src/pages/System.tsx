@@ -9,6 +9,7 @@ import { bytes, duration, josa, pct, rate } from '../lib/format';
 import { Link, setQuery, useLocation, useTitle } from '../lib/router';
 import { useApi, useLive } from '../lib/store';
 import { BackupsPanel } from './Backups';
+import { TransferPanel } from './Transfer';
 
 interface Info {
   hostname: string;
@@ -37,7 +38,7 @@ interface Res {
   cpuWeight: number | null;
 }
 
-type SysTab = 'status' | 'backups' | 'advanced';
+type SysTab = 'status' | 'backups' | 'transfer' | 'advanced';
 
 export function System({ me }: { me: Me }) {
   useTitle('서버');
@@ -68,11 +69,13 @@ export function System({ me }: { me: Me }) {
         tabs={[
           { value: 'status', label: '상태' },
           { value: 'backups', label: '백업' },
+          { value: 'transfer', label: '옮기기' },
           { value: 'advanced', label: '고급' },
         ]}
       />
       {tab === 'status' && <StatusTab info={info ?? undefined} />}
       {tab === 'backups' && <BackupsPanel me={me} />}
+      {tab === 'transfer' && <TransferPanel me={me} />}
       {tab === 'advanced' && (
         <div className="space-y-9">
           <p className="px-1 text-body text-muted">처음에는 건드리지 않아도 됩니다. 서버를 직접 조정하고 싶을 때만 쓰세요.</p>

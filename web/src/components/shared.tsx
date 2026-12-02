@@ -1,7 +1,8 @@
-import { Check, Clock, Ellipsis, ExternalLink, Play, RotateCw, Square, X } from 'lucide-react';
+import { ArrowRightLeft, Check, Clock, Ellipsis, ExternalLink, Play, RotateCw, Square, X } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
 import { delayText, josa, sha } from '../lib/format';
+import { navigate } from '../lib/router';
 import type { RunState } from '../lib/store';
 import { Badge, Button, IconButton, Modal, cx, toast, useAction, useConfirm } from './ui';
 
@@ -216,6 +217,39 @@ export function AppMenu({ slug, name, state, deployed, publicUrl }: { slug: stri
                   if (await confirm({ title: `${josa(name, '을', '를')} 정지할까요?`, body: '자동 배포는 새 코드를 받아 두기만 하고 앱을 시작하지 않습니다.', confirm: '정지' })) act('stop', '정지했습니다');
                 }))}
           {deployed && item(<RotateCw size={16} />, '재시작', () => act('restart', '재시작했습니다'))}
+          {item(<ArrowRightLeft size={16} />, '다른 서버로 옮기기', () => {
+            setOpen(false);
+            navigate(`/system?tab=transfer&app=${encodeURIComponent(slug)}`);
+          })}
+        </div>
+      </Modal>
+    </>
+  );
+}
+
+/** 디비 상세의 "···" 메뉴: 옮기기 탭을 이 DB 를 고른 채로 연다 */
+export function DbTransferMenu({ slug, name }: { slug: string; name: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <IconButton title={`${name} 동작`} onClick={() => setOpen(true)} className="text-accent-2">
+        <Ellipsis size={20} />
+      </IconButton>
+      <Modal open={open} onClose={() => setOpen(false)} title={name} width={420}>
+        <div className="card -mx-1 overflow-hidden bg-surface-2">
+          <button
+            type="button"
+            onClick={() => {
+              setOpen(false);
+              navigate(`/system?tab=transfer&db=${encodeURIComponent(slug)}`);
+            }}
+            className="row flex w-full items-center gap-3 pl-4 text-left transition-colors active:bg-fill cursor-pointer"
+          >
+            <span className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-tile bg-fill-2 text-fg-2">
+              <ArrowRightLeft size={16} />
+            </span>
+            <span className="row-body flex min-h-[50px] flex-1 items-center pr-4 text-body">다른 서버로 옮기기</span>
+          </button>
         </div>
       </Modal>
     </>

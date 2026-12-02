@@ -28,6 +28,7 @@ const ROUTES: [string, (p: Record<string, string>, me: Me) => React.ReactNode][]
   // 예전 메뉴 주소
   ['/backups', () => <Redirect to="/system?tab=backups" />],
   ['/audit', () => <Redirect to="/settings?tab=audit" />],
+  ['/transfer', () => <Redirect to="/system?tab=transfer" />],
 ];
 
 function Router({ me }: { me: Me }) {

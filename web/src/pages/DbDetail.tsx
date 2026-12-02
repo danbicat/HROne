@@ -35,6 +35,7 @@ import { api, errorText } from '../lib/api';
 import { bytes, dateTime, duration, josa } from '../lib/format';
 import { Link, navigate, setQuery, useLocation, useTitle } from '../lib/router';
 import { useApi, useUnit } from '../lib/store';
+import { DbTransferMenu } from '../components/shared';
 import { BackupList, type Backup } from './Backups';
 import { DbIcon, type DbSummary } from './Dashboard';
 
@@ -109,7 +110,9 @@ export function DbDetail({ slug, me }: { slug: string; me: Me }) {
           </span>
         }
         actions={
-          db.initialized ? (
+          <>
+          <DbTransferMenu slug={db.slug} name={db.name} />
+          {db.initialized ? (
             <>
               {!on ? (
                 <Button size="sm" variant="success" icon={<Play size={14} />} loading={busy === 'start'} onClick={() => act('start')}>
@@ -137,7 +140,8 @@ export function DbDetail({ slug, me }: { slug: string; me: Me }) {
                 초기화 다시 시도
               </Button>
             )
-          )
+          )}
+          </>
         }
       />
 
