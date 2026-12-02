@@ -12,6 +12,7 @@ export const PATHS = {
   appdata: path.join(DATA, 'appdata'),
   databases: path.join(DATA, 'databases'),
   backups: path.join(DATA, 'backups'),
+  transfers: path.join(DATA, 'transfers'),
   logs: path.join(DATA, 'logs'),
   deployLogs: path.join(DATA, 'logs', 'deploys'),
   runtimes: path.join(DATA, 'runtimes'),

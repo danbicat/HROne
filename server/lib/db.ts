@@ -103,6 +103,28 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX audit_ts ON audit(ts DESC);
   `,
+  `
+  CREATE TABLE transfers (
+    id INTEGER PRIMARY KEY,
+    direction TEXT NOT NULL,
+    status TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    auth_hash TEXT,
+    code_enc TEXT,
+    file TEXT,
+    size INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '{}',
+    source_state TEXT NOT NULL DEFAULT '{}',
+    peer TEXT,
+    result TEXT NOT NULL DEFAULT '{}',
+    error TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    finished_at INTEGER
+  );
+  CREATE INDEX transfers_auth ON transfers(auth_hash);
+  `,
 ];
 
 export function openDb() {

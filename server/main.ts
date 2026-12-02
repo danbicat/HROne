@@ -9,6 +9,8 @@ import { registerAuth } from './http/routes/auth.ts';
 import { registerDatabases } from './http/routes/databases.ts';
 import { registerDeploys } from './http/routes/deploys.ts';
 import { registerSystem } from './http/routes/system.ts';
+import { registerTransferIn } from './http/routes/transfer-in.ts';
+import { registerTransferOut } from './http/routes/transfer-out.ts';
 import { registerWs } from './http/ws.ts';
 import { openDb } from './lib/db.ts';
 import { errMsg, log } from './lib/log.ts';
@@ -25,6 +27,7 @@ import { startMonitor } from './services/monitor.ts';
 import { notify } from './services/notify.ts';
 import { writeSlices } from './services/systemd.ts';
 import { pollTick } from './services/watcher.ts';
+import { expireTick, recoverOnBoot as recoverTransfersOnBoot } from './services/transfer/store.ts';
 
 for (const d of [DATA, PATHS.apps, PATHS.appdata, PATHS.databases, PATHS.backups, PATHS.deployLogs, PATHS.runtimes, PATHS.tmp]) {
   fs.mkdirSync(d, { recursive: true });
@@ -72,6 +75,8 @@ server.addHook('onRequest', async (req, reply) => {
     return reply.code(403).type('text/plain; charset=utf-8').send(`HROne: 이 IP(${req.clientIp})에서는 접속할 수 없습니다. Tailscale 이나 내부망으로 접속하세요.`);
   }
   if (!url.startsWith('/api/')) return;
+  // 다른 HROne 이 이전 코드(Bearer)로 가져간다. IP 제한은 위에서 이미 적용
+  if (url.startsWith('/api/transfer-pull/')) return;
   // 다른 사이트에서 WebSocket 을 여는 것(CSWSH) 차단
   if (url === '/api/ws') {
     const origin = req.headers.origin;
@@ -97,6 +102,8 @@ registerApps(server);
 registerDeploys(server);
 registerDatabases(server);
 registerSystem(server);
+registerTransferOut(server);
+registerTransferIn(server);
 registerWs(server);
 
 await registerWeb(server, PATHS.webDist);
@@ -120,6 +127,7 @@ async function reconcile() {
     await writeDbRuntime(db).catch((e) => log.warn(`db runtime ${db.slug}: ${errMsg(e)}`));
   }
   recoverOnBoot();
+  recoverTransfersOnBoot();
 }
 
 await reconcile();
@@ -132,6 +140,13 @@ setInterval(() => {
     log.warn(`scheduler: ${errMsg(e)}`);
   }
 }, 1000).unref();
+setInterval(() => {
+  try {
+    expireTick();
+  } catch (e) {
+    log.warn(`transfer expire: ${errMsg(e)}`);
+  }
+}, 10 * 60_000).unref();
 setInterval(() => void pollTick().catch((e) => log.warn(`poll: ${errMsg(e)}`)), 5000).unref();
 setInterval(() => void scheduledTick().catch((e) => log.warn(`backup: ${errMsg(e)}`)), 60_000).unref();
 setInterval(() => void autoUpdateTick().catch((e) => log.warn(`auto-update: ${errMsg(e)}`)), 60_000).unref();
