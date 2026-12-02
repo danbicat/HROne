@@ -15,6 +15,7 @@ import {
   OUT_STATUS,
   renameKey,
   inTitle,
+  resultItems,
   type ExportPreview,
   type InspectResult,
   type InStatus,
@@ -636,7 +637,7 @@ function InRow({ t, first, reload }: { t: TransferView; first: boolean; reload: 
     <div className={cx('px-4 py-3 sm:px-5', !first && 'hairline-t')}>
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <div className={cx('truncate text-body', !t.result?.items?.length && !t.summary && 'text-muted')}>{inTitle(t)}</div>
+          <div className={cx('truncate text-body', !resultItems(t).length && !t.summary && 'text-muted')}>{inTitle(t)}</div>
           <div className="mt-0.5 truncate text-footnote text-muted">
             {t.peer ?? '-'} · {ago(t.createdAt)}
           </div>

@@ -39,10 +39,17 @@ export interface TransferSummary {
   apps: SummaryApp[];
 }
 
-/** 이전 기록의 result 모양은 계약에 없다. 없는 칸은 summary 로 대신 보여 준다 */
+/** 받은 기록의 result (docs/TRANSFER.md §4). 진행 중이면 비어 있어 summary 로 대신 보여 준다 */
 export interface InResult {
-  items?: { kind: 'app' | 'db'; from: string; to: string }[];
+  apps?: { from: string; to: string; port: number | null }[];
+  dbs?: { from: string; to: string; port: number }[];
   warnings?: string[];
+  deployIds?: number[];
+}
+
+/** 결과의 앱·DB 를 한 줄로 (앱 먼저) */
+export function resultItems(t: TransferView): { from: string; to: string }[] {
+  return [...(t.result?.apps ?? []), ...(t.result?.dbs ?? [])];
 }
 
 /** GET /api/transfers 의 한 줄 */
@@ -141,8 +148,8 @@ export function summaryTitle(s: TransferSummary): string {
 
 /** 받은 기록 제목: 결과가 있으면 결과, 진행 중이면 summary 의 slug */
 export function inTitle(t: TransferView): string {
-  const items = t.result?.items;
-  if (items?.length) return items.map((i) => (i.from === i.to ? i.to : `${i.from} → ${i.to}`)).join(', ');
+  const items = resultItems(t);
+  if (items.length) return items.map((i) => (i.from === i.to ? i.to : `${i.from} → ${i.to}`)).join(', ');
   if (t.summary) return [...t.summary.apps.map((a) => a.slug), ...t.summary.dbs.map((d) => d.slug)].join(', ') || '항목 없음';
   return '준비 중…';
 }

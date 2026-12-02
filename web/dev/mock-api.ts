@@ -2546,7 +2546,7 @@ server.post('/api/transfers/import', async (req) => {
     Object.assign(row, {
       status: 'done',
       finishedAt: Date.now(),
-      result: { items: (plan.items as Body[]).map((i) => ({ kind: i.kind, from: i.from, to: i.to })), warnings: ['앱 ' + (plan.items as Body[])[0]!.to + ' 의 GitHub 토큰이 없어 첫 배포는 멈춰 있습니다'] },
+      result: { apps: (plan.items as Body[]).filter((i) => i.kind === 'app').map((i) => ({ from: i.from, to: i.to, port: i.port ?? 3100 })), dbs: (plan.items as Body[]).filter((i) => i.kind === 'db').map((i) => ({ from: i.from, to: i.to, port: i.port ?? 3400 })), deployIds: [], warnings: ['앱 ' + (plan.items as Body[])[0]!.to + ' 의 GitHub 토큰이 없어 첫 배포는 멈춰 있습니다'] },
     });
     importBusy = false;
     refresh('transfers');
@@ -2559,7 +2559,7 @@ server.post('/api/transfers/import', async (req) => {
 transfers.push(
   { id: 1, direction: 'out', status: 'completed', mode: 'move', size: 52 * MB, summary: xferSummaryOf(['hrbot'], ['hrbot-db'], 'move'), peer: '100.100.1.7', result: null, error: null, createdBy: 'admin', createdAt: NOW - 3 * HOUR, expiresAt: null, finishedAt: NOW - 2 * HOUR, code: null },
   { id: 2, direction: 'out', status: 'ready', mode: 'copy', size: 80 * MB, summary: xferSummaryOf(['forms'], ['forms-db'], 'copy'), peer: null, result: null, error: null, createdBy: 'admin', createdAt: NOW - 30 * MIN, expiresAt: NOW + 20 * HOUR, finishedAt: NOW - 29 * MIN, code: XFER_CODE },
-  { id: 3, direction: 'in', status: 'done', mode: 'move', size: 130 * MB, summary: xferSummaryOf(['ticket'], ['ticket-db'], 'move'), peer: 'http://100.100.1.1:7700', result: { items: [{ kind: 'app', from: 'ticket', to: 'ticket' }, { kind: 'db', from: 'ticket-db', to: 'ticket-db2' }], warnings: ['앱 ticket 는 이 서버의 전역 GitHub 토큰을 씁니다. 받는 서버에도 토큰이 있어야 합니다'] }, error: null, createdBy: 'admin', createdAt: NOW - 26 * HOUR, expiresAt: null, finishedAt: NOW - 25 * HOUR, code: null },
+  { id: 3, direction: 'in', status: 'done', mode: 'move', size: 130 * MB, summary: xferSummaryOf(['ticket'], ['ticket-db'], 'move'), peer: 'http://100.100.1.1:7700', result: { apps: [{ from: 'ticket', to: 'ticket', port: 3004 }], dbs: [{ from: 'ticket-db', to: 'ticket-db2', port: 3307 }], deployIds: [], warnings: ['앱 ticket 는 이 서버의 전역 GitHub 토큰을 씁니다. 받는 서버에도 토큰이 있어야 합니다'] }, error: null, createdBy: 'admin', createdAt: NOW - 26 * HOUR, expiresAt: null, finishedAt: NOW - 25 * HOUR, code: null },
 );
 transferSeq = 3;
 
