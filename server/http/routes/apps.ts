@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { audit } from '../../lib/audit.ts';
-import { errMsg } from '../../lib/log.ts';
+import { errMsg, log } from '../../lib/log.ts';
 import { randomToken } from '../../lib/crypto.ts';
 import { getSetting, q, setSetting } from '../../lib/db.ts';
 import { run } from '../../lib/exec.ts';
@@ -11,6 +11,7 @@ import { settings } from '../../lib/settings.ts';
 import type { App, AppConfig, EnvVar } from '../../lib/types.ts';
 import { HttpError, rmrf } from '../../lib/util.ts';
 import * as appgit from '../../services/appgit.ts';
+import * as cloudflare from '../../services/cloudflare.ts';
 import { checkApp } from '../../services/watcher.ts';
 import * as apps from '../../services/apps.ts';
 import { backupAppData } from '../../services/backups.ts';
@@ -184,8 +185,18 @@ export function registerApps(server: FastifyInstance) {
         q.run('INSERT OR REPLACE INTO app_links (app_id, database_id, prefix) VALUES (?, ?, ?)', created.id, db.id, normPrefix(l.prefix));
       }
     }
+    // Cloudflare 토큰이 있으면 공개 주소를 터널·DNS 에 연결한다. 실패해도 앱은 만들어 둔다
+    let cloudflareError: string | undefined;
+    const host = cloudflare.hostnameOf(created.config.publicUrl);
+    if (host && (await cloudflare.enabled())) {
+      try {
+        await cloudflare.publish({ slug: created.slug, port: created.config.port }, host, actor(req));
+      } catch (e) {
+        cloudflareError = errMsg(e);
+      }
+    }
     const deployId = b.deployNow === false ? null : await deploy.requestDeploy(created.slug, { trigger: 'initial', actor: actor(req) });
-    return { app: appSummary(apps.getApp(created.slug)), deployId };
+    return { app: appSummary(apps.getApp(created.slug)), deployId, ...(cloudflareError ? { cloudflareError } : {}) };
   });
 
   // ----- 상세 / 수정 -----
@@ -216,8 +227,38 @@ export function registerApps(server: FastifyInstance) {
   server.patch('/api/apps/:slug', async (req) => {
     const { slug } = req.params as { slug: string };
     const b = (req.body ?? {}) as Body;
-    const r = await apps.updateApp(slug, { name: b.name, config: b.config }, actor(req));
-    return { app: appSummary(r.app), redeploy: r.redeploy };
+    const app = apps.getApp(slug);
+    // 공개 주소나 포트가 바뀌면 저장 전에 Cloudflare 에 먼저 연결한다 (실패하면 아무것도 저장하지 않음)
+    const touches = !!b.config && ('publicUrl' in b.config || 'port' in b.config);
+    const cfOn = touches && (await cloudflare.enabled());
+    const next = cfOn ? apps.normalizeConfig(b.config, app.config) : null;
+    const port = next?.port ?? app.config.port;
+    const oldHost = cloudflare.hostnameOf(app.config.publicUrl);
+    const host = next ? cloudflare.hostnameOf(next.publicUrl) : null;
+    const repoint = !!host && (host !== oldHost || port !== app.config.port);
+    if (repoint && host) await cloudflare.publish({ slug, port }, host, actor(req));
+    let r: Awaited<ReturnType<typeof apps.updateApp>>;
+    try {
+      r = await apps.updateApp(slug, { name: b.name, config: b.config }, actor(req));
+    } catch (e) {
+      // 저장이 실패했으면 Cloudflare 쪽도 원래대로 되돌린다
+      if (repoint && host) {
+        if (host !== oldHost) await cloudflare.unpublish(host, { slug, actor: actor(req) }).catch(() => {});
+        else if (app.config.port) await cloudflare.publish({ slug, port: app.config.port }, host).catch(() => {});
+      }
+      throw e;
+    }
+    const warnings: string[] = [];
+    let cloudflareRes: 'published' | 'removed' | null = repoint ? 'published' : null;
+    if (cfOn && oldHost && oldHost !== host) {
+      try {
+        await cloudflare.unpublish(oldHost, { slug, actor: actor(req), onlyIfService: app.config.port ? `http://127.0.0.1:${app.config.port}` : undefined });
+        if (!host) cloudflareRes = 'removed';
+      } catch (e) {
+        warnings.push(`이전 주소(${oldHost}) 의 Cloudflare 연결을 지우지 못했습니다: ${errMsg(e)}`);
+      }
+    }
+    return { app: appSummary(r.app), redeploy: r.redeploy, cloudflare: cloudflareRes, warnings };
   });
 
   server.get('/api/apps/:slug/detect', async (req) => {
@@ -425,7 +466,15 @@ export function registerApps(server: FastifyInstance) {
     for (const s of dbSlugs) {
       if (!linkedIds.has(getDb(s).id)) throw new HttpError(400, `${s} 는 이 앱에 연결된 DB 가 아닙니다`);
     }
+    // 공개 주소의 터널 규칙과 DNS 를 지운다 (실패해도 삭제는 계속한다)
+    const host = cloudflare.hostnameOf(app.config.publicUrl);
+    const cfHost = host && (await cloudflare.enabled()) ? host : null;
     const res = await apps.terminateApp(slug, { backup: b.backup !== false }, actor(req), (a) => backupAppData(a, 'terminate', true));
+    if (cfHost) {
+      await cloudflare.unpublish(cfHost, { slug, actor: actor(req), onlyIfService: app.config.port ? `http://127.0.0.1:${app.config.port}` : undefined }).catch((e) => {
+        log.warn(`app ${slug}: Cloudflare 공개 주소 해제 실패 (${cfHost}): ${errMsg(e)}`);
+      });
+    }
     const dbResults: { slug: string; backupFile: string | null }[] = [];
     for (const s of dbSlugs) {
       const r = await terminateDatabase(s, actor(req), b.backup !== false ? (db) => backupDatabase(db, 'terminate') : null);

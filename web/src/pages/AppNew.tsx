@@ -99,6 +99,7 @@ export function AppNew() {
   const [port, setPort] = useState('');
   const [healthPath, setHealthPath] = useState('');
   const [publicUrl, setPublicUrl] = useState('');
+  const cfToken = useApi<{ cloudflareTokenSet: boolean }>('/api/settings');
   const [pollSec, setPollSec] = useState<number | null>(null);
   const [autostart, setAutostart] = useState(true);
   const [autoRollback, setAutoRollback] = useState(true);
@@ -177,7 +178,7 @@ export function AppNew() {
   const create = async () => {
     setCreating(true);
     try {
-      const r = await api.post<{ app: { slug: string }; deployId: number }>('/api/apps', {
+      const r = await api.post<{ app: { slug: string }; deployId: number; cloudflareError?: string }>('/api/apps', {
         slug,
         name: name || slug,
         gitToken: auth === 'token' ? gitToken || undefined : undefined,
@@ -207,7 +208,8 @@ export function AppNew() {
           autoRollback,
         },
       });
-      toast.ok('앱을 만들고 첫 배포를 시작했습니다');
+      if (r.cloudflareError) toast.error(`앱은 만들었지만 Cloudflare 연결에 실패했습니다: ${r.cloudflareError}. 앱 개요에서 다시 연결할 수 있습니다`);
+      else toast.ok('앱을 만들고 첫 배포를 시작했습니다');
       navigate(`/apps/${r.app.slug}?tab=deploys&deploy=${r.deployId}`);
     } catch (e) {
       toast.error(errorText(e));
@@ -531,7 +533,7 @@ export function AppNew() {
                     </Field>
                   </div>
                   <div className="grid gap-5 sm:grid-cols-2">
-                    <Field label="공개 주소" hint="cloudflared 로 연결한 도메인 (링크 표시용)">
+                    <Field label="공개 주소" hint={cfToken.data?.cloudflareTokenSet ? 'Cloudflare 토큰이 있어 이 주소를 자동으로 연결합니다' : 'cloudflared 로 연결한 도메인 (링크 표시용)'}>
                       <input className="input" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value)} placeholder="https://app.example.com" />
                     </Field>
                     <Field label="디스코드 웹후크" hint="비우면 설정의 기본 웹후크">

@@ -187,6 +187,7 @@ export function registerSystem(server: FastifyInstance) {
       defaults: settings.defaults(),
       alerts: settings.alerts(),
       githubTokenSet: !!settings.githubToken(),
+      cloudflareTokenSet: !!settings.cloudflareToken(),
       discordWebhook: discord ? discord.replace(/\/[\w-]{20,}$/, '/••••••') : '',
       discordSet: !!discord,
     };
@@ -224,6 +225,7 @@ export function registerSystem(server: FastifyInstance) {
       });
     }
     if (typeof b.githubToken === 'string') settings.setGithubToken(b.githubToken.trim());
+    if (typeof b.cloudflareToken === 'string') settings.setCloudflareToken(b.cloudflareToken.trim());
     if (typeof b.discordWebhook === 'string') {
       const url = b.discordWebhook.trim();
       if (url && !isDiscordWebhook(url)) throw new HttpError(400, '디스코드 웹후크 URL 형식이 아닙니다 (https://discord.com/api/webhooks/...)');
