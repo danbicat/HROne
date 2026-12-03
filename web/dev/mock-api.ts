@@ -903,6 +903,7 @@ const settings = {
   defaults: { pollIntervalSec: 60, notify: { push: true, pending: true, start: false, success: true, failure: true, crash: true } as Record<string, boolean> },
   alerts: { enabled: true, diskPercent: 90, memPercent: 95 },
   githubToken: 'ghp_' + hex(36),
+  cloudflareToken: process.env.HRONE_MOCK_CF === 'none' ? '' : 'cf-mock-token',
   discordWebhook: 'https://discord.com/api/webhooks/000000000000000000/' + hex(60),
 };
 let limits = {
@@ -1582,6 +1583,7 @@ server.get('/api/settings', async () => ({
   defaults: settings.defaults,
   alerts: settings.alerts,
   githubTokenSet: !!settings.githubToken,
+  cloudflareTokenSet: !!settings.cloudflareToken,
   discordWebhook: maskHook(settings.discordWebhook),
   discordSet: !!settings.discordWebhook,
 }));
@@ -1595,6 +1597,7 @@ server.put('/api/settings', async (req) => {
   if (b.defaults) settings.defaults = { ...settings.defaults, ...b.defaults };
   if (b.alerts) settings.alerts = { ...settings.alerts, ...b.alerts };
   if (typeof b.githubToken === 'string') settings.githubToken = b.githubToken;
+  if (typeof b.cloudflareToken === 'string') settings.cloudflareToken = b.cloudflareToken.trim();
   if (typeof b.discordWebhook === 'string') settings.discordWebhook = b.discordWebhook;
   audit('settings.update', '', Object.keys(b));
   return { ok: true, restartNeeded };
@@ -1726,6 +1729,68 @@ server.post('/api/apps', async (req) => {
   return { app: appSummary(app), deployId };
 });
 
+// ---------- Cloudflare (가짜) ----------
+// HRONE_MOCK_CF: none(토큰 없음) | notunnel(터널 없음) | tokenerr(토큰 오류) | empty(연결된 주소 없음) | 그 밖은 정상
+// HRONE_MOCK_CF_APP: ok(연결됨, 기본) | other(포트 다름) | missing(터널에 없음) | nodns(DNS 없음) | conflict(DNS 충돌)
+const CF_MODE = process.env.HRONE_MOCK_CF ?? 'ok';
+const CF_APP = process.env.HRONE_MOCK_CF_APP ?? 'ok';
+const cfTunnelId = '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d';
+const cfTunnel = () => (CF_MODE === 'notunnel' ? null : { id: cfTunnelId, accountId: 'acc-mock', source: '/etc/cloudflared/token' });
+const cfTokenOk = () => (CF_MODE === 'tokenerr' ? false : true);
+const cfHost = (u: string) => (u ? u.replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase() : '');
+function cfHostnames() {
+  if (CF_MODE === 'empty') return [];
+  const list = apps
+    .filter((a) => a.config.publicUrl && a.config.port)
+    .map((a) => ({ hostname: cfHost(a.config.publicUrl), service: `http://127.0.0.1:${a.config.port}`, app: a.slug }));
+  list.push({ hostname: 'old.example.com', service: 'http://127.0.0.1:4999', app: null });
+  return list;
+}
+function cfAppStatus(app: App) {
+  const hostname = cfHost(app.config.publicUrl);
+  const enabled = !!settings.cloudflareToken && !!cfTunnel();
+  const expectedService = app.config.port ? `http://127.0.0.1:${app.config.port}` : null;
+  const base = { enabled, hostname: hostname || null, expectedService, ingress: null as 'ok' | 'other' | 'missing' | null, ingressService: null as string | null, dns: null as 'ok' | 'missing' | 'conflict' | null, dnsRecord: null as string | null, error: null as string | null };
+  if (!enabled || !hostname) return base;
+  if (CF_APP === 'missing') base.ingress = 'missing';
+  else if (CF_APP === 'other') {
+    base.ingress = 'other';
+    base.ingressService = 'http://127.0.0.1:4001';
+  } else {
+    base.ingress = 'ok';
+    base.ingressService = expectedService;
+  }
+  if (CF_APP === 'conflict') {
+    base.dns = 'conflict';
+    base.dnsRecord = 'A 1.2.3.4';
+  } else if (CF_APP === 'nodns') base.dns = 'missing';
+  else {
+    base.dns = 'ok';
+    base.dnsRecord = `CNAME ${cfTunnelId}.cfargotunnel.com`;
+  }
+  return base;
+}
+server.get('/api/cloudflare/status', async () => {
+  const tunnel = cfTunnel();
+  const tokenSet = !!settings.cloudflareToken;
+  const tokenOk = tokenSet ? cfTokenOk() : null;
+  return {
+    tokenSet,
+    tunnel,
+    tokenOk,
+    error: tokenSet && !tokenOk ? 'Cloudflare: Invalid API Token' : null,
+    hostnames: tokenSet && tokenOk && tunnel ? cfHostnames() : [],
+  };
+});
+server.get('/api/apps/:slug/cloudflare', async (req) => cfAppStatus(getApp(P(req).slug!)));
+server.post('/api/apps/:slug/cloudflare/sync', async (req) => {
+  const app = getApp(P(req).slug!);
+  if (!app.config.publicUrl) throw new HttpError(400, '공개 주소가 없습니다');
+  if (!settings.cloudflareToken || !cfTunnel()) throw new HttpError(400, 'Cloudflare API 토큰을 설정에서 먼저 저장하세요');
+  audit('cloudflare.publish', app.slug, { hostname: cfHost(app.config.publicUrl), port: app.config.port });
+  return cfAppStatus(app);
+});
+
 server.get('/api/apps/:slug', async (req) => {
   const app = getApp(P(req).slug!);
   return {
@@ -1752,13 +1817,17 @@ server.patch('/api/apps/:slug', async (req) => {
   const b = B(req);
   if (typeof b.name === 'string' && b.name.trim()) app.name = b.name.trim();
   let redeploy = false;
+  let cloudflare: 'published' | 'removed' | null = null;
   if (b.config && typeof b.config === 'object') {
     for (const k of ['installCmd', 'buildCmd', 'startCmd', 'runtimeVersion', 'rootDir', 'branch', 'repoUrl'] as const) if (k in b.config && b.config[k] !== app.config[k]) redeploy = true;
+    const oldHost = cfHost(app.config.publicUrl);
     app.config = { ...app.config, ...b.config };
+    const newHost = cfHost(app.config.publicUrl);
+    if (settings.cloudflareToken && cfTunnel() && newHost !== oldHost) cloudflare = newHost ? 'published' : 'removed';
   }
   audit('app.update', app.slug, Object.keys(b.config ?? {}));
   refresh('apps');
-  return { app: appSummary(app), redeploy };
+  return { app: appSummary(app), redeploy, cloudflare, warnings: [] };
 });
 
 server.get('/api/apps/:slug/detect', async (req) => {

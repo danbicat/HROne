@@ -58,6 +58,16 @@ export const settings = {
   setGithubToken(token: string) {
     setSetting('github_token', token ? encrypt(token) : '');
   },
+  cloudflareToken(): string {
+    try {
+      return decrypt(getSetting<string>('cloudflare_token', ''));
+    } catch {
+      return '';
+    }
+  },
+  setCloudflareToken(token: string) {
+    setSetting('cloudflare_token', token ? encrypt(token) : '');
+  },
   discordWebhook(): string {
     try {
       return decrypt(getSetting<string>('discord_webhook', ''));

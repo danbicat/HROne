@@ -4,7 +4,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ReauthDialog } from '../components/Dialogs';
 import { PanelUpdate } from '../components/PanelUpdate';
 import type { Me } from '../components/Layout';
-import { Badge, Button, Card, CopyField, Field, IconButton, IconTile, List, Modal, Notice, PageHeader, Row, SectionHeader, Segmented, Tabs, Toggle, cx, toast, useAction } from '../components/ui';
+import { Badge, Button, Card, CopyField, ErrorBox, Field, IconButton, IconTile, KV, List, Modal, Notice, PageHeader, Row, SectionHeader, Segmented, Spinner, Tabs, Toggle, cx, toast, useAction } from '../components/ui';
 import { api, errorText } from '../lib/api';
 import { ago, josa } from '../lib/format';
 import { setTheme, useTheme, type ThemePref } from '../lib/theme';
@@ -17,6 +17,7 @@ interface SettingsData {
   defaults: { pollIntervalSec: number; notify: Record<string, boolean> };
   alerts: { enabled: boolean; diskPercent: number; memPercent: number };
   githubTokenSet: boolean;
+  cloudflareTokenSet: boolean;
   discordWebhook: string;
   discordSet: boolean;
 }
@@ -75,6 +76,7 @@ export function Settings({ me }: { me: Me }) {
       {tab === 'connect' && data && (
         <div className="space-y-9">
           <GitHub s={data} reload={reload} />
+          <Cloudflare s={data} reload={reload} />
           <Notifications s={data} reload={reload} />
         </div>
       )}
@@ -181,6 +183,122 @@ function GitHub({ s, reload }: { s: SettingsData; reload: () => void }) {
           </Button>
         )}
       </div>
+    </Section>
+  );
+}
+
+interface CloudflareStatusData {
+  tokenSet: boolean;
+  tunnel: { id: string; accountId: string; source: string } | null;
+  tokenOk: boolean | null;
+  error: string | null;
+  hostnames: { hostname: string; service: string; app: string | null }[];
+}
+
+function Cloudflare({ s, reload }: { s: SettingsData; reload: () => void }) {
+  const [token, setToken] = useState('');
+  const { busy, run } = useAction();
+  const st = useApi<CloudflareStatusData>('/api/cloudflare/status');
+  const d = st.data;
+  const refreshAll = () => {
+    reload();
+    st.reload();
+  };
+  return (
+    <Section title="Cloudflare" actions={s.cloudflareTokenSet ? <Badge tone="green">토큰 설정됨</Badge> : <Badge>토큰 없음</Badge>}>
+      <p className="text-footnote text-muted">
+        토큰을 넣으면 앱의 공개 주소를 저장할 때 cloudflared 터널의 호스트 이름과 DNS 를 자동으로 맞춥니다. 필요한 권한: 계정 › Cloudflare Tunnel › 편집, 영역 › DNS › 편집, 영역 › 영역 › 읽기 (영역 리소스는 사용할 도메인 또는 모든 영역). 토큰은{' '}
+        <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer" className="text-accent-2 hover:opacity-75">
+          dash.cloudflare.com → 내 프로필 → API 토큰
+        </a>
+        에서 만듭니다.
+      </p>
+      <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+        <input className="input mono min-w-0 flex-1" type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder={s.cloudflareTokenSet ? '새 토큰으로 바꾸기' : 'Cloudflare API 토큰'} autoComplete="off" />
+        <Button
+          variant="primary"
+          disabled={!token}
+          loading={busy === 's'}
+          onClick={() =>
+            run('s', async () => {
+              await api.put('/api/settings', { cloudflareToken: token });
+              const c = await api.get<CloudflareStatusData>('/api/cloudflare/status');
+              setToken('');
+              refreshAll();
+              if (c.tokenOk) toast.ok('저장했습니다. 토큰을 확인했습니다');
+              else toast.error(c.error ?? '토큰을 확인하지 못했습니다');
+            })
+          }
+        >
+          저장
+        </Button>
+        {s.cloudflareTokenSet && (
+          <Button variant="danger" loading={busy === 'd'} onClick={() => run('d', () => api.put('/api/settings', { cloudflareToken: '' }).then(refreshAll), '토큰을 지웠습니다')}>
+            지우기
+          </Button>
+        )}
+      </div>
+
+      {st.loading && !d ? (
+        <div className="flex items-center gap-2 text-footnote text-muted">
+          <Spinner size={14} />
+          Cloudflare 상태 확인 중...
+        </div>
+      ) : st.error && !d ? (
+        <ErrorBox error={st.error} onRetry={st.reload} />
+      ) : d ? (
+        <>
+          <KV
+            items={[
+              [
+                '터널',
+                d.tunnel ? (
+                  <span>
+                    <span className="mono">{d.tunnel.id.slice(0, 8)}…</span> <span className="text-footnote text-muted">({d.tunnel.source})</span>
+                  </span>
+                ) : (
+                  <span className="text-warn">cloudflared 터널을 찾지 못했습니다</span>
+                ),
+              ],
+              ...(s.cloudflareTokenSet
+                ? ([
+                    [
+                      '토큰 확인',
+                      d.tokenOk === true ? <Badge tone="green">확인됨</Badge> : d.tokenOk === false ? <span className="text-bad">{d.error}</span> : <span className="text-muted">확인 중</span>,
+                    ],
+                  ] as [ReactNode, ReactNode][])
+                : []),
+            ]}
+          />
+          {d.tokenOk !== false && d.error && <Notice tone="red">{d.error}</Notice>}
+          {d.tokenOk && d.tunnel && (
+            <div>
+              <div className="mb-2 text-footnote text-muted">연결된 주소</div>
+              {d.hostnames.length === 0 ? (
+                <div className="rounded-control bg-fill/60 px-4 py-3 text-footnote text-muted">연결된 주소가 없습니다</div>
+              ) : (
+                <div className="overflow-hidden rounded-control bg-fill/60">
+                  {d.hostnames.map((h, i) => (
+                    <div key={h.hostname} className={cx('flex items-center justify-between gap-3 px-4 py-3', i > 0 && 'hairline-t')}>
+                      <div className="min-w-0">
+                        <div className="mono truncate text-body">{h.hostname}</div>
+                        <div className="mono truncate text-footnote text-muted">{h.service}</div>
+                      </div>
+                      {h.app ? (
+                        <Link to={`/apps/${h.app}`} className="shrink-0 text-footnote font-medium text-accent-2 hover:opacity-75">
+                          {h.app}
+                        </Link>
+                      ) : (
+                        <Badge>앱 없음</Badge>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      ) : null}
     </Section>
   );
 }

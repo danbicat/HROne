@@ -189,6 +189,63 @@ export function AppDetail({ slug, me }: { slug: string; me: Me }) {
 
 // ---------- 개요 ----------
 
+interface AppCfStatus {
+  enabled: boolean;
+  hostname: string | null;
+  expectedService: string | null;
+  ingress: 'ok' | 'other' | 'missing' | null;
+  ingressService: string | null;
+  dns: 'ok' | 'missing' | 'conflict' | null;
+  dnsRecord: string | null;
+  error: string | null;
+}
+
+/** 공개 주소가 Cloudflare 터널·DNS 에 제대로 연결돼 있는지 한 줄로 보여 준다 (토큰과 터널이 있을 때만) */
+function CloudflareLine({ slug }: { slug: string }) {
+  const st = useApi<AppCfStatus>(`/api/apps/${slug}/cloudflare`);
+  const { busy, run } = useAction();
+  const d = st.data;
+  if (!d || !d.enabled || !d.hostname) return null;
+  const linked = d.ingress === 'ok' && d.dns === 'ok';
+  const conflict = d.dns === 'conflict';
+  const label = d.error
+    ? d.error
+    : conflict
+      ? `DNS 충돌 (${d.dnsRecord})`
+      : d.ingress === 'missing'
+        ? '터널에 없음'
+        : d.ingress === 'other'
+          ? `포트 다름 (${d.ingressService})`
+          : d.dns === 'missing'
+            ? 'DNS 없음'
+            : 'Cloudflare 연결됨';
+  const tone = linked ? 'bg-ok-dot' : conflict || d.error ? 'bg-bad-dot' : 'bg-warn-dot';
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-footnote">
+      <span className="inline-flex min-w-0 items-center gap-2 text-fg-2">
+        <span className={cx('h-2 w-2 shrink-0 rounded-full', tone)} />
+        <span className={cx('break-words', conflict || d.error ? 'text-bad' : linked ? '' : 'text-warn')}>{label}</span>
+      </span>
+      {!linked && !conflict && (
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={busy === 'c'}
+          onClick={() =>
+            run('c', async () => {
+              await api.post(`/api/apps/${slug}/cloudflare/sync`);
+              st.reload();
+              toast.ok('Cloudflare 에 연결했습니다');
+            })
+          }
+        >
+          연결
+        </Button>
+      )}
+    </div>
+  );
+}
+
 /** 공개 주소(배포 도메인)를 개요에서 바로 고친다. 설정 → 기본의 공개 주소와 같은 값 */
 function PublicUrlEditor({ app, reload }: { app: AppDetailData; reload: () => void }) {
   const [editing, setEditing] = useState(false);
@@ -203,8 +260,10 @@ function PublicUrlEditor({ app, reload }: { app: AppDetailData; reload: () => vo
     if (next === app.publicUrl) return setEditing(false);
     setSaving(true);
     try {
-      await api.patch(`/api/apps/${app.slug}`, { config: { publicUrl: next } });
-      toast.ok(next ? '공개 주소를 저장했습니다' : '공개 주소를 지웠습니다');
+      const r = await api.patch<{ cloudflare: 'published' | 'removed' | null; warnings: string[] }>(`/api/apps/${app.slug}`, { config: { publicUrl: next } });
+      if (r.warnings?.length) toast.error(r.warnings.join('\n'));
+      else if (r.cloudflare === 'published') toast.ok('공개 주소를 저장하고 Cloudflare 에 연결했습니다');
+      else toast.ok(next ? '공개 주소를 저장했습니다' : '공개 주소를 지웠습니다');
       setEditing(false);
       reload();
     } catch (e) {
@@ -252,14 +311,17 @@ function PublicUrlEditor({ app, reload }: { app: AppDetailData; reload: () => vo
     );
 
   return app.publicUrl ? (
-    <div className="flex items-center justify-between gap-3">
-      <a href={app.publicUrl} target="_blank" rel="noreferrer" className="inline-flex min-w-0 items-center gap-1.5 text-headline font-medium text-accent-2 hover:opacity-75">
-        <span className="truncate">{hostOf(app.publicUrl)}</span>
-        <ExternalLink size={15} className="shrink-0" />
-      </a>
-      <Button size="sm" variant="plain" icon={<Pencil size={14} />} onClick={() => setEditing(true)}>
-        수정
-      </Button>
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-3">
+        <a href={app.publicUrl} target="_blank" rel="noreferrer" className="inline-flex min-w-0 items-center gap-1.5 text-headline font-medium text-accent-2 hover:opacity-75">
+          <span className="truncate">{hostOf(app.publicUrl)}</span>
+          <ExternalLink size={15} className="shrink-0" />
+        </a>
+        <Button size="sm" variant="plain" icon={<Pencil size={14} />} onClick={() => setEditing(true)}>
+          수정
+        </Button>
+      </div>
+      <CloudflareLine key={`${app.publicUrl}:${app.port}`} slug={app.slug} />
     </div>
   ) : (
     <div className="flex flex-wrap items-center justify-between gap-3">

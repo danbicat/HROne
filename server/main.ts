@@ -5,6 +5,7 @@ import Fastify from 'fastify';
 import { clientIp, ipAllowed, loadSession } from './http/auth.ts';
 import { registerWeb } from './http/web.ts';
 import { registerApps } from './http/routes/apps.ts';
+import { registerCloudflare } from './http/routes/cloudflare.ts';
 import { registerAuth } from './http/routes/auth.ts';
 import { registerDatabases } from './http/routes/databases.ts';
 import { registerDeploys } from './http/routes/deploys.ts';
@@ -94,6 +95,7 @@ server.setErrorHandler((err, req, reply) => {
 
 registerAuth(server);
 registerApps(server);
+registerCloudflare(server);
 registerDeploys(server);
 registerDatabases(server);
 registerSystem(server);
