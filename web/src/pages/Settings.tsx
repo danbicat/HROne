@@ -272,8 +272,7 @@ function Cloudflare({ s, reload }: { s: SettingsData; reload: () => void }) {
           />
           {d.tokenOk !== false && d.error && <Notice tone="red">{d.error}</Notice>}
           {d.tokenOk && d.tunnel && (
-            <div>
-              <div className="mb-2 text-footnote text-muted">연결된 주소</div>
+            <Field label="연결된 주소">
               {d.hostnames.length === 0 ? (
                 <div className="rounded-control bg-fill/60 px-4 py-3 text-footnote text-muted">연결된 주소가 없습니다</div>
               ) : (
@@ -295,7 +294,7 @@ function Cloudflare({ s, reload }: { s: SettingsData; reload: () => void }) {
                   ))}
                 </div>
               )}
-            </div>
+            </Field>
           )}
         </>
       ) : null}

@@ -3,10 +3,13 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, test } from 'node:test';
 import {
+  appStatusWith,
   hostnameOf,
+  localPort,
   parseTunnelToken,
   publishWith,
   removeIngress,
+  sameService,
   unpublishWith,
   upsertIngress,
   zoneCandidates,
@@ -208,4 +211,103 @@ test('해제: 규칙이 없으면 PUT 을 하지 않는다', async () => {
   reset({ ingress: [{ service: 'http_status:404' }] });
   await unpublishWith(CTX, 'gone.danbi.cat');
   assert.equal(puts().length, 0);
+});
+
+test('서비스 비교: localhost 와 127.0.0.1, 끝 슬래시는 같다', () => {
+  assert.ok(sameService('http://localhost:4000', 'http://127.0.0.1:4000/'));
+  assert.ok(sameService('HTTP://LOCALHOST:4000', 'http://127.0.0.1:4000'));
+  assert.ok(!sameService('http://127.0.0.1:4000', 'http://127.0.0.1:4001'));
+  assert.equal(localPort('http://localhost:4000/'), 4000);
+  assert.equal(localPort('ssh://127.0.0.1:22'), null);
+  assert.equal(localPort('http://10.0.0.5:4000'), null);
+});
+
+test('경로 규칙은 교체·제거하지 않고 위치도 그대로 둔다', () => {
+  const ingress: IngressRule[] = [
+    { hostname: 'x.danbi.cat', path: '/api/hooks/*', service: 'http://127.0.0.1:9' },
+    { hostname: 'x.danbi.cat', service: 'http://127.0.0.1:4000' },
+    { service: 'http_status:404' },
+  ];
+  assert.deepEqual(upsertIngress(ingress, 'x.danbi.cat', 'http://127.0.0.1:4001'), [
+    { hostname: 'x.danbi.cat', path: '/api/hooks/*', service: 'http://127.0.0.1:9' },
+    { hostname: 'x.danbi.cat', service: 'http://127.0.0.1:4001' },
+    { service: 'http_status:404' },
+  ]);
+  assert.deepEqual(removeIngress(ingress, 'x.danbi.cat'), [ingress[0], ingress[2]]);
+});
+
+test('덮어쓰기 금지: 다른 앱 포트, 패널 포트, ssh 서비스면 409 이고 PUT/POST 가 없다', async () => {
+  const used = () => new Map([[4000, '앱 forms'], [7700, 'HROne 패널']]);
+  for (const svc of ['http://127.0.0.1:4000', 'http://127.0.0.1:7700', 'ssh://127.0.0.1:22']) {
+    reset({ ingress: [{ hostname: 'todo.danbi.cat', service: svc }, { service: 'http_status:404' }] });
+    await assert.rejects(publishWith(CTX, { slug: 'todo', port: 4010 }, 'todo.danbi.cat', { usedPorts: used }), (e: Error & { status?: number }) => {
+      assert.equal(e.status, 409);
+      if (svc === 'http://127.0.0.1:4000') assert.equal(e.message, `todo.danbi.cat 은 이미 ${svc} 에 연결돼 있습니다 (앱 forms)`);
+      return true;
+    });
+    assert.equal(puts().length, 0, svc);
+    assert.equal(posts().length, 0, svc);
+  }
+});
+
+test('덮어쓰기 허용: 이 앱의 예전 포트이거나 아무도 쓰지 않는 로컬 포트', async () => {
+  const used = () => new Map([[7700, 'HROne 패널']]);
+  reset({ ingress: [{ hostname: 'todo.danbi.cat', service: 'http://127.0.0.1:4000' }, { service: 'http_status:404' }] });
+  await publishWith(CTX, { slug: 'todo', port: 4010 }, 'todo.danbi.cat', { previousPort: 4000, usedPorts: used });
+  assert.equal(puts().length, 1);
+  assert.deepEqual((puts()[0]!.body as { config: Stub['config'] }).config?.ingress?.[0], { hostname: 'todo.danbi.cat', service: 'http://127.0.0.1:4010' });
+
+  reset({ ingress: [{ hostname: 'todo.danbi.cat', service: 'http://127.0.0.1:4555' }, { service: 'http_status:404' }] }, [
+    { id: 'r1', type: 'CNAME', name: 'todo.danbi.cat', content: TARGET },
+  ]);
+  await publishWith(CTX, { slug: 'todo', port: 4010 }, 'todo.danbi.cat', { usedPorts: used });
+  assert.equal(puts().length, 1);
+});
+
+test('같은 뜻의 규칙이 이미 있으면 PUT 하지 않는다 (localhost 표기 포함)', async () => {
+  reset({ ingress: [{ hostname: 'todo.danbi.cat', service: 'http://localhost:4010/' }, { service: 'http_status:404' }] }, [
+    { id: 'r1', type: 'CNAME', name: 'todo.danbi.cat', content: TARGET },
+  ]);
+  await publishWith(CTX, { slug: 'todo', port: 4010 }, 'todo.danbi.cat', { usedPorts: () => new Map() });
+  assert.equal(puts().length, 0);
+  assert.equal(posts().length, 0);
+});
+
+test('appStatusWith: 연결됨 / localhost 도 연결됨 / 포트 다름 / 터널에 없음 / DNS 충돌', async () => {
+  const app = { slug: 'todo', port: 4010, publicUrl: 'https://todo.danbi.cat' };
+  const cname = { id: 'r1', type: 'CNAME', name: 'todo.danbi.cat', content: TARGET };
+  const rules = (service: string) => ({ ingress: [{ hostname: 'todo.danbi.cat', service }, { service: 'http_status:404' }] });
+
+  reset(rules('http://127.0.0.1:4010'), [cname]);
+  let st = await appStatusWith(CTX, app);
+  assert.equal(st.enabled, true);
+  assert.equal(st.ingress, 'ok');
+  assert.equal(st.dns, 'ok');
+  assert.equal(st.dnsRecord, `CNAME ${TARGET}`);
+  assert.equal(st.error, null);
+
+  reset(rules('http://localhost:4010'), [cname]);
+  st = await appStatusWith(CTX, app);
+  assert.equal(st.ingress, 'ok');
+
+  reset(rules('http://127.0.0.1:4011'), [cname]);
+  st = await appStatusWith(CTX, app);
+  assert.equal(st.ingress, 'other');
+  assert.equal(st.ingressService, 'http://127.0.0.1:4011');
+
+  reset({ ingress: [{ service: 'http_status:404' }] }, [cname]);
+  st = await appStatusWith(CTX, app);
+  assert.equal(st.ingress, 'missing');
+  assert.equal(st.ingressService, null);
+
+  reset(rules('http://127.0.0.1:4010'), [{ id: 'r2', type: 'A', name: 'todo.danbi.cat', content: '1.2.3.4' }]);
+  st = await appStatusWith(CTX, app);
+  assert.equal(st.ingress, 'ok');
+  assert.equal(st.dns, 'conflict');
+  assert.equal(st.dnsRecord, 'A 1.2.3.4');
+
+  st = await appStatusWith(null, app);
+  assert.equal(st.enabled, false);
+  assert.equal(st.hostname, 'todo.danbi.cat');
+  assert.equal(st.ingress, null);
 });
