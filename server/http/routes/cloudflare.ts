@@ -23,7 +23,7 @@ export function registerCloudflare(server: FastifyInstance) {
     const app = apps.getApp(slug);
     const host = cloudflare.hostnameOf(app.config.publicUrl);
     if (!host) throw new HttpError(400, '공개 주소가 없습니다');
-    await cloudflare.publish({ slug, port: app.config.port }, host, actor(req));
+    await cloudflare.publish({ slug, port: app.config.port }, host, actor(req), { previousPort: app.config.port });
     return appCloudflare(apps.getApp(slug));
   });
 }

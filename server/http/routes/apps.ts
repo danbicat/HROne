@@ -236,7 +236,7 @@ export function registerApps(server: FastifyInstance) {
     const oldHost = cloudflare.hostnameOf(app.config.publicUrl);
     const host = next ? cloudflare.hostnameOf(next.publicUrl) : null;
     const repoint = !!host && (host !== oldHost || port !== app.config.port);
-    if (repoint && host) await cloudflare.publish({ slug, port }, host, actor(req));
+    if (repoint && host) await cloudflare.publish({ slug, port }, host, actor(req), { previousPort: app.config.port });
     let r: Awaited<ReturnType<typeof apps.updateApp>>;
     try {
       r = await apps.updateApp(slug, { name: b.name, config: b.config }, actor(req));
@@ -244,7 +244,7 @@ export function registerApps(server: FastifyInstance) {
       // 저장이 실패했으면 Cloudflare 쪽도 원래대로 되돌린다
       if (repoint && host) {
         if (host !== oldHost) await cloudflare.unpublish(host, { slug, actor: actor(req) }).catch(() => {});
-        else if (app.config.port) await cloudflare.publish({ slug, port: app.config.port }, host).catch(() => {});
+        else if (app.config.port) await cloudflare.publish({ slug, port: app.config.port }, host, null, { previousPort: port }).catch(() => {});
       }
       throw e;
     }

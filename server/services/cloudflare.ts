@@ -4,7 +4,7 @@ import { tryRun } from '../lib/exec.ts';
 import { errMsg, log } from '../lib/log.ts';
 import { settings } from '../lib/settings.ts';
 import { HttpError } from '../lib/util.ts';
-import { listApps } from './apps.ts';
+import { listApps, usedPorts } from './apps.ts';
 
 // Cloudflare 토큰으로 cloudflared 터널의 공개 호스트 이름(ingress)과 DNS CNAME 을 관리한다.
 // 토큰은 설정에 암호화해 저장하고, 웹 클라이언트에는 절대 내보내지 않는다.
@@ -56,7 +56,7 @@ export interface AppRef {
   port: number | null;
 }
 
-interface CfContext {
+export interface CfContext {
   token: string;
   tunnel: TunnelRef;
 }
@@ -115,10 +115,33 @@ export async function findTunnel(): Promise<TunnelRef | null> {
   return null;
 }
 
-/** ingress 에서 같은 호스트 이름 규칙을 빼고, 새 규칙을 catch-all 앞에 넣는다 */
+/** 같은 서비스인지: localhost 와 127.0.0.1, 끝 슬래시, 대소문자 차이는 같은 것으로 본다 */
+export function normalizeService(s: string): string {
+  return s.trim().replace(/\/+$/, '').replace(/^(https?):\/\/localhost(?=:|$)/i, '$1://127.0.0.1').toLowerCase();
+}
+
+export function sameService(a: string, b: string): boolean {
+  return normalizeService(a) === normalizeService(b);
+}
+
+/** http(s)://127.0.0.1:<포트> 또는 localhost 의 포트. 그 밖의 서비스는 null */
+export function localPort(service: string): number | null {
+  const m = /^https?:\/\/(?:127\.0\.0\.1|localhost):(\d+)\/?$/i.exec(service.trim());
+  return m ? Number(m[1]) : null;
+}
+
+/** 이 호스트 이름의 규칙 중 경로가 없는 것. 경로(path) 규칙은 여기 해당하지 않는다 */
+export function targetRule(ingress: IngressRule[] | undefined, hostname: string): IngressRule | undefined {
+  const h = hostname.toLowerCase();
+  return (ingress ?? []).find((r) => !r.path && (r.hostname ?? '').toLowerCase() === h);
+}
+
+const isTarget = (r: IngressRule, h: string) => !r.path && (r.hostname ?? '').toLowerCase() === h;
+
+/** 경로 없는 같은 호스트 규칙을 빼고, 새 규칙을 catch-all 앞에 넣는다. 경로 규칙은 그대로 둔다 */
 export function upsertIngress(ingress: IngressRule[] | undefined, hostname: string, service: string): IngressRule[] {
   const h = hostname.toLowerCase();
-  const list = (ingress ?? []).filter((r) => (r.hostname ?? '').toLowerCase() !== h);
+  const list = (ingress ?? []).filter((r) => !isTarget(r, h));
   const rule: IngressRule = { hostname, service };
   const idx = list.findIndex((r) => !r.hostname);
   if (idx >= 0) {
@@ -130,7 +153,25 @@ export function upsertIngress(ingress: IngressRule[] | undefined, hostname: stri
 
 export function removeIngress(ingress: IngressRule[] | undefined, hostname: string): IngressRule[] {
   const h = hostname.toLowerCase();
-  return (ingress ?? []).filter((r) => (r.hostname ?? '').toLowerCase() !== h);
+  return (ingress ?? []).filter((r) => !isTarget(r, h));
+}
+
+/**
+ * 같은 호스트에 이미 다른 서비스가 연결돼 있으면 덮어쓰지 않는다.
+ * 예외: 로컬 포트이고, 이 앱의 예전 포트이거나 어떤 앱·패널·DB 도 쓰지 않는 포트(오래된 규칙)일 때만 교체한다.
+ */
+export function checkTakeover(
+  ingress: IngressRule[] | undefined,
+  hostname: string,
+  service: string,
+  opts: { previousPort?: number | null; usedPorts: () => Map<number, string> },
+): void {
+  const cur = targetRule(ingress, hostname);
+  if (!cur || sameService(cur.service, service)) return;
+  const port = localPort(cur.service);
+  if (port !== null && (port === opts.previousPort || !opts.usedPorts().has(port))) return;
+  const owner = port !== null ? opts.usedPorts().get(port) : undefined;
+  throw new HttpError(409, `${hostname} 은 이미 ${cur.service} 에 연결돼 있습니다${owner ? ` (${owner})` : ''}`);
 }
 
 /** 'a.b.danbi.cat' → ['a.b.danbi.cat', 'b.danbi.cat', 'danbi.cat'] (한 단어짜리 TLD 는 제외) */
@@ -275,25 +316,30 @@ export async function status(): Promise<CloudflareStatus> {
 export async function appStatus(app: AppRef & { publicUrl: string }): Promise<AppCfStatus> {
   const token = settings.cloudflareToken();
   const tunnel = token ? await findTunnel() : null;
+  return appStatusWith(token && tunnel ? { token, tunnel } : null, app);
+}
+
+/** 토큰과 터널이 있을 때 앱의 공개 주소가 터널 규칙과 DNS 에 어떻게 연결돼 있는지 본다 (ctx 가 null 이면 자동 연결 꺼짐) */
+export async function appStatusWith(ctx: CfContext | null, app: AppRef & { publicUrl: string }): Promise<AppCfStatus> {
   const hostname = hostnameOf(app.publicUrl);
   const expectedService = app.port ? `http://127.0.0.1:${app.port}` : null;
-  const out: AppCfStatus = { enabled: !!(token && tunnel), hostname, expectedService, ingress: null, ingressService: null, dns: null, dnsRecord: null, error: null };
-  if (!token || !tunnel || !hostname) return out;
+  const out: AppCfStatus = { enabled: !!ctx, hostname, expectedService, ingress: null, ingressService: null, dns: null, dnsRecord: null, error: null };
+  if (!ctx || !hostname) return out;
   try {
-    const cfg = await getConfig(token, tunnel);
-    const rule = (cfg.ingress ?? []).find((r) => (r.hostname ?? '').toLowerCase() === hostname);
+    const cfg = await getConfig(ctx.token, ctx.tunnel);
+    const rule = targetRule(cfg.ingress, hostname);
     if (!rule) out.ingress = 'missing';
     else {
       out.ingressService = rule.service;
-      out.ingress = rule.service === expectedService ? 'ok' : 'other';
+      out.ingress = expectedService && sameService(rule.service, expectedService) ? 'ok' : 'other';
     }
-    const zone = await findZone(token, hostname);
+    const zone = await findZone(ctx.token, hostname);
     if (!zone) {
       out.error = `${hostname} 의 도메인이 이 Cloudflare 계정(토큰 권한)에 없습니다`;
       return out;
     }
-    const recs = await dnsRecords(token, zone.id, hostname);
-    const mine = recs.find((r) => isTunnelCname(r, tunnel));
+    const recs = await dnsRecords(ctx.token, zone.id, hostname);
+    const mine = recs.find((r) => isTunnelCname(r, ctx.tunnel));
     if (mine) {
       out.dns = 'ok';
       out.dnsRecord = `CNAME ${mine.content}`;
@@ -307,20 +353,29 @@ export async function appStatus(app: AppRef & { publicUrl: string }): Promise<Ap
   return out;
 }
 
-/** 토큰/터널을 주입해 발행한다 (순서: 포트 → 영역 → DNS 충돌 검사 → ingress PUT → DNS 생성) */
-export async function publishWith(ctx: CfContext, app: AppRef, hostname: string) {
+export interface PublishOpts {
+  /** 이 앱이 지금 규칙에 쓰고 있는 예전 포트 (교체 허용) */
+  previousPort?: number | null;
+  /** 사용 중인 포트 목록 (기본: 앱·패널·DB 포트). 테스트에서 주입한다 */
+  usedPorts?: () => Map<number, string>;
+}
+
+/** 토큰/터널을 주입해 발행한다 (순서: 포트 → 영역 → 설정 읽기 → 덮어쓰기 검사 → DNS 충돌 검사 → ingress PUT → DNS 생성) */
+export async function publishWith(ctx: CfContext, app: AppRef, hostname: string, opts: PublishOpts = {}) {
   if (!app.port) throw new HttpError(400, '포트가 없는 앱은 공개 주소를 연결할 수 없습니다');
   const service = `http://127.0.0.1:${app.port}`;
   const zone = await findZone(ctx.token, hostname);
   if (!zone) throw new HttpError(400, `${hostname} 의 도메인이 이 Cloudflare 계정(토큰 권한)에 없습니다`);
   const cfg = await getConfig(ctx.token, ctx.tunnel);
+  checkTakeover(cfg.ingress, hostname, service, { previousPort: opts.previousPort, usedPorts: opts.usedPorts ?? (() => usedPorts()) });
   const recs = await dnsRecords(ctx.token, zone.id, hostname);
   const hasMine = recs.some((r) => isTunnelCname(r, ctx.tunnel));
   if (!hasMine && recs[0]) throw new HttpError(409, `${hostname} 에 이미 다른 DNS 레코드가 있습니다 (${recs[0].type} ${recs[0].content})`);
 
-  const nextIngress = upsertIngress(cfg.ingress, hostname, service);
-  const ingressChanged = JSON.stringify(nextIngress) !== JSON.stringify(cfg.ingress ?? []);
-  if (ingressChanged) await putConfig(ctx.token, ctx.tunnel, { ...cfg, ingress: nextIngress });
+  // 같은 뜻의 규칙이 이미 있으면 (localhost 든 127.0.0.1 이든) 건드리지 않는다
+  const existing = targetRule(cfg.ingress, hostname);
+  const ingressChanged = !(existing && sameService(existing.service, service));
+  if (ingressChanged) await putConfig(ctx.token, ctx.tunnel, { ...cfg, ingress: upsertIngress(cfg.ingress, hostname, service) });
   if (!hasMine) {
     try {
       await cf(ctx.token, 'POST', `/zones/${zone.id}/dns_records`, {
@@ -338,18 +393,18 @@ export async function publishWith(ctx: CfContext, app: AppRef, hostname: string)
   }
 }
 
-export async function publish(app: AppRef, hostname: string, actor: Actor | null = null) {
+export async function publish(app: AppRef, hostname: string, actor: Actor | null = null, opts: PublishOpts = {}) {
   const ctx = await context();
-  await publishWith(ctx, app, hostname);
+  await publishWith(ctx, app, hostname, opts);
   audit(actor, 'cloudflare.publish', app.slug, { hostname, port: app.port });
   log.info(`cloudflare publish ${hostname} -> ${app.slug}`);
 }
 
-/** ingress 규칙을 빼고, DNS 는 이 터널을 가리키는 CNAME 일 때만 지운다 */
+/** 경로 없는 규칙만 뺀다. onlyIfService 가 다르면 건드리지 않고, DNS 는 이 터널을 가리키는 CNAME 일 때만 지운다 */
 export async function unpublishWith(ctx: CfContext, hostname: string, opts: { onlyIfService?: string } = {}) {
   const cfg = await getConfig(ctx.token, ctx.tunnel);
-  const rule = (cfg.ingress ?? []).find((r) => (r.hostname ?? '').toLowerCase() === hostname.toLowerCase());
-  if (rule && opts.onlyIfService && rule.service !== opts.onlyIfService) return;
+  const rule = targetRule(cfg.ingress, hostname);
+  if (rule && opts.onlyIfService && !sameService(rule.service, opts.onlyIfService)) return;
   if (rule) await putConfig(ctx.token, ctx.tunnel, { ...cfg, ingress: removeIngress(cfg.ingress, hostname) });
   const zone = await findZone(ctx.token, hostname);
   if (!zone) return;
