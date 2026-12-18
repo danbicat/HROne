@@ -1,4 +1,4 @@
-import { Check, Clock, Ellipsis, ExternalLink, Play, RotateCw, Square, X } from 'lucide-react';
+import { Check, Clock, Ellipsis, ExternalLink, Play, Plus, RotateCw, Square, Trash2, X } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
 import { delayText, josa, sha } from '../lib/format';
@@ -153,6 +153,94 @@ export function normalizeUrl(v: string) {
 }
 
 export const hostOf = (url: string) => url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+
+/** 정리한 공개 주소 목록: 빈 줄은 빼고 https:// 를 붙인다 */
+export const cleanUrls = (v: string[]) => v.map(normalizeUrl).filter(Boolean);
+
+/** 서버(hostnameOf)와 같은 기준: URL 의 hostname (포트·경로·대소문자 무시) */
+const hostKey = (url: string) => {
+  try {
+    return new URL(normalizeUrl(url)).hostname.toLowerCase();
+  } catch {
+    return hostOf(url).split(/[/?#]/)[0].toLowerCase();
+  }
+};
+
+/** 같은 호스트가 두 번 들어 있는지 (대소문자와 경로는 무시) */
+export function hasDupes(urls: string[]) {
+  const seen = new Set<string>();
+  for (const u of cleanUrls(urls)) {
+    const h = hostKey(u);
+    if (seen.has(h)) return true;
+    seen.add(h);
+  }
+  return false;
+}
+
+/** 공개 주소 여러 개를 받는 입력. 맨 위가 대표 주소 */
+export function PublicUrlsInput({
+  value,
+  onChange,
+  autoFocus,
+  idPrefix,
+  max = 10,
+}: {
+  value: string[];
+  onChange: (v: string[]) => void;
+  autoFocus?: boolean;
+  idPrefix: string;
+  max?: number;
+}) {
+  const rows = value.length ? value : [''];
+  const set = (i: number, v: string) => onChange(rows.map((x, j) => (j === i ? v : x)));
+  const keys = rows.map((r) => (normalizeUrl(r) ? hostKey(normalizeUrl(r)) : ''));
+  return (
+    <div className="space-y-2">
+      {rows.map((r, i) => {
+        const dupe = !!keys[i] && keys.indexOf(keys[i]) !== i;
+        return (
+          <div key={i}>
+            <div className="flex items-center gap-2">
+              <input
+                id={`${idPrefix}-${i}`}
+                className={cx('input min-w-0 flex-1', dupe && '!shadow-[0_0_0_1px_var(--color-bad)]')}
+                value={r}
+                onChange={(e) => set(i, e.target.value)}
+                placeholder="https://app.example.com"
+                inputMode="url"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                autoFocus={autoFocus && i === 0}
+                aria-invalid={dupe || undefined}
+              />
+              {rows.length > 1 && (
+                <span className="flex w-16 shrink-0 justify-center">
+                  {i === 0 ? (
+                    <Badge tone="gray">대표</Badge>
+                  ) : (
+                    <Button size="sm" variant="plain" className="!px-2" onClick={() => onChange([rows[i], ...rows.filter((_, j) => j !== i)])}>
+                      대표로
+                    </Button>
+                  )}
+                </span>
+              )}
+              <IconButton title="삭제" className="hover:text-bad" onClick={() => onChange(rows.length > 1 ? rows.filter((_, j) => j !== i) : [''])}>
+                <Trash2 size={15} />
+              </IconButton>
+            </div>
+            {dupe && <div className="hint !mt-1 text-bad">같은 주소가 두 번 있습니다</div>}
+          </div>
+        );
+      })}
+      {rows.length < max && (
+        <Button size="sm" variant="plain" icon={<Plus size={15} />} onClick={() => onChange([...rows, ''])}>
+          주소 추가
+        </Button>
+      )}
+    </div>
+  );
+}
 
 /**
  * 목록 줄(링크) 안에서 쓰는 공개 주소. 누르면 줄의 상세 화면 대신 그 주소를 새 탭으로 연다.

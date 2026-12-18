@@ -124,6 +124,7 @@ interface AppConfig {
   allowInstallScripts: boolean;
   port: number | null;
   publicUrl: string;
+  publicUrls: string[];
   writeDotenv: boolean;
   deployMode: 'auto' | 'delay' | 'manual';
   deployDelaySec: number;
@@ -164,6 +165,7 @@ interface App {
 
 function mkConfig(o: Partial<AppConfig> & { runtime: 'node' | 'python'; repoUrl: string }): AppConfig {
   const node = o.runtime === 'node';
+  const publicUrls = o.publicUrls ?? (o.publicUrl ? [o.publicUrl] : []);
   return {
     runtimeVersion: node ? '24' : '3.13',
     branch: 'main',
@@ -177,6 +179,7 @@ function mkConfig(o: Partial<AppConfig> & { runtime: 'node' | 'python'; repoUrl:
     allowInstallScripts: false,
     port: null,
     publicUrl: '',
+    publicUrls: [],
     writeDotenv: true,
     deployMode: 'auto',
     deployDelaySec: 0,
@@ -196,6 +199,8 @@ function mkConfig(o: Partial<AppConfig> & { runtime: 'node' | 'python'; repoUrl:
     notify: { push: true, pending: true, start: false, success: true, failure: true, crash: true },
     backup: { enabled: true, mode: 'daily', time: '04:00', intervalHours: 6, keep: 7 },
     ...o,
+    publicUrls,
+    publicUrl: publicUrls[0] ?? '',
   };
 }
 
@@ -266,6 +271,7 @@ addApp({
     repoUrl: gh('shop'),
     port: 3000,
     publicUrl: 'https://store.example.com',
+    publicUrls: ['https://store.example.com', 'https://shop-rewards.example.com'],
     healthPath: '/api/health',
     deployMode: 'delay',
     deployDelaySec: 300,
@@ -1296,6 +1302,7 @@ function appSummary(app: App) {
     branch: app.config.branch,
     port: app.config.port,
     publicUrl: app.config.publicUrl,
+    publicUrls: app.config.publicUrls,
     deployMode: app.config.deployMode,
     deployDelaySec: app.config.deployDelaySec,
     autostart: app.config.autostart,
@@ -1697,7 +1704,10 @@ server.post('/api/apps', async (req) => {
   const slug = String(b.slug ?? '').trim();
   if (!/^[a-z0-9][a-z0-9-]{1,30}$/.test(slug)) throw new HttpError(400, '앱 ID 는 영문 소문자/숫자/- 2~31자');
   if (apps.some((a) => a.slug === slug)) throw new HttpError(409, '이미 있는 앱 ID 입니다');
-  const config = (b.config ?? {}) as Partial<AppConfig>;
+  const config = { ...(b.config ?? {}) } as Partial<AppConfig>;
+  const urls = resolveUrls(config as Body, { publicUrl: '', publicUrls: [] });
+  config.publicUrls = urls;
+  config.publicUrl = urls[0] ?? '';
   const app = addApp({
     slug,
     name: String(b.name || slug),
@@ -1731,44 +1741,80 @@ server.post('/api/apps', async (req) => {
 
 // ---------- Cloudflare (가짜) ----------
 // HRONE_MOCK_CF: none(토큰 없음) | notunnel(터널 없음) | tokenerr(토큰 오류) | empty(연결된 주소 없음) | 그 밖은 정상
-// HRONE_MOCK_CF_APP: ok(연결됨, 기본) | other(포트 다름) | missing(터널에 없음) | nodns(DNS 없음) | conflict(DNS 충돌)
+// HRONE_MOCK_CF_APP: 주소 목록의 첫 주소(대표) 상태. ok(연결됨, 기본) | other(포트 다름) | missing(터널에 없음) | nodns(DNS 없음) | conflict(DNS 충돌)
+// HRONE_MOCK_CF_APP2: 두 번째 이후 주소의 상태. 같은 값, 기본 missing
 const CF_MODE = process.env.HRONE_MOCK_CF ?? 'ok';
 const CF_APP = process.env.HRONE_MOCK_CF_APP ?? 'ok';
+const CF_APP2 = process.env.HRONE_MOCK_CF_APP2 ?? 'missing';
 const cfTunnelId = '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d';
 const cfTunnel = () => (CF_MODE === 'notunnel' ? null : { id: cfTunnelId, accountId: 'acc-mock', source: '/etc/cloudflared/token' });
 const cfTokenOk = () => (CF_MODE === 'tokenerr' ? false : true);
 const cfHost = (u: string) => (u ? u.replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase() : '');
+const cfOn = () => !!settings.cloudflareToken && !!cfTunnel();
 function cfHostnames() {
   if (CF_MODE === 'empty') return [];
-  const list = apps
-    .filter((a) => a.config.publicUrl && a.config.port)
-    .map((a) => ({ hostname: cfHost(a.config.publicUrl), service: `http://127.0.0.1:${a.config.port}`, app: a.slug }));
+  const list: { hostname: string; service: string; app: string | null }[] = [];
+  for (const a of apps) if (a.config.port) for (const u of a.config.publicUrls) list.push({ hostname: cfHost(u), service: `http://127.0.0.1:${a.config.port}`, app: a.slug });
   list.push({ hostname: 'old.example.com', service: 'http://127.0.0.1:4999', app: null });
   return list;
 }
-function cfAppStatus(app: App) {
-  const hostname = cfHost(app.config.publicUrl);
-  const enabled = !!settings.cloudflareToken && !!cfTunnel();
+function cfHostStatus(app: App, url: string, mode: string) {
+  const hostname = cfHost(url);
+  const enabled = cfOn();
   const expectedService = app.config.port ? `http://127.0.0.1:${app.config.port}` : null;
-  const base = { enabled, hostname: hostname || null, expectedService, ingress: null as 'ok' | 'other' | 'missing' | null, ingressService: null as string | null, dns: null as 'ok' | 'missing' | 'conflict' | null, dnsRecord: null as string | null, error: null as string | null };
+  const base = { url, enabled, hostname: hostname || null, expectedService, ingress: null as 'ok' | 'other' | 'missing' | null, ingressService: null as string | null, dns: null as 'ok' | 'missing' | 'conflict' | null, dnsRecord: null as string | null, error: null as string | null };
   if (!enabled || !hostname) return base;
-  if (CF_APP === 'missing') base.ingress = 'missing';
-  else if (CF_APP === 'other') {
+  if (mode === 'missing') base.ingress = 'missing';
+  else if (mode === 'other') {
     base.ingress = 'other';
     base.ingressService = 'http://127.0.0.1:4001';
   } else {
     base.ingress = 'ok';
     base.ingressService = expectedService;
   }
-  if (CF_APP === 'conflict') {
+  if (mode === 'conflict') {
     base.dns = 'conflict';
     base.dnsRecord = 'A 1.2.3.4';
-  } else if (CF_APP === 'nodns') base.dns = 'missing';
+  } else if (mode === 'nodns') base.dns = 'missing';
   else {
     base.dns = 'ok';
     base.dnsRecord = `CNAME ${cfTunnelId}.cfargotunnel.com`;
   }
   return base;
+}
+function cfAppStatus(app: App) {
+  const hosts = app.config.publicUrls.map((u, i) => cfHostStatus(app, u, i === 0 ? CF_APP : CF_APP2));
+  const empty = cfHostStatus(app, '', CF_APP);
+  return { ...(hosts[0] ?? empty), url: app.config.publicUrls[0] ?? '', hosts };
+}
+
+// 공개 주소 목록 해석 (서버의 resolvePublicUrls 와 같은 우선순위): publicUrls 가 바뀌면 그것, 아니면 publicUrl 이 바뀐 경우 대표만 교체
+const normUrl = (v: unknown) => {
+  const t = String(v ?? '').trim().replace(/\/+$/, '');
+  return t ? (/^https?:\/\//i.test(t) ? t : `https://${t}`) : '';
+};
+function resolveUrls(input: Body, base: { publicUrl: string; publicUrls: string[] }): string[] {
+  let list = base.publicUrls;
+  if ('publicUrls' in input) {
+    const v = input.publicUrls;
+    const arr = v == null ? [] : Array.isArray(v) ? v : typeof v === 'string' ? v.split('\n') : null;
+    if (!arr) throw new HttpError(400, '공개 주소 형식이 올바르지 않습니다');
+    const next = arr.map(normUrl).filter(Boolean);
+    if (next.join('\n') !== base.publicUrls.join('\n')) list = next;
+    else return base.publicUrls;
+  } else if ('publicUrl' in input && normUrl(input.publicUrl) !== normUrl(base.publicUrl)) {
+    const p = normUrl(input.publicUrl);
+    list = p ? [p, ...base.publicUrls.slice(1)] : base.publicUrls.slice(1);
+  } else return base.publicUrls;
+  const seen = new Set<string>();
+  for (const u of list) {
+    const h = cfHost(u);
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:\d+)?$/.test(h)) throw new HttpError(400, `공개 주소 형식이 올바르지 않습니다: ${u}`);
+    if (seen.has(h)) throw new HttpError(400, `같은 주소가 두 번 들어 있습니다: ${h}`);
+    seen.add(h);
+  }
+  if (list.length > 10) throw new HttpError(400, '공개 주소는 10개까지 넣을 수 있습니다');
+  return list;
 }
 server.get('/api/cloudflare/status', async () => {
   const tunnel = cfTunnel();
@@ -1785,9 +1831,11 @@ server.get('/api/cloudflare/status', async () => {
 server.get('/api/apps/:slug/cloudflare', async (req) => cfAppStatus(getApp(P(req).slug!)));
 server.post('/api/apps/:slug/cloudflare/sync', async (req) => {
   const app = getApp(P(req).slug!);
-  if (!app.config.publicUrl) throw new HttpError(400, '공개 주소가 없습니다');
-  if (!settings.cloudflareToken || !cfTunnel()) throw new HttpError(400, 'Cloudflare API 토큰을 설정에서 먼저 저장하세요');
-  audit('cloudflare.publish', app.slug, { hostname: cfHost(app.config.publicUrl), port: app.config.port });
+  const only = String(B(req).hostname ?? '').toLowerCase();
+  if (!app.config.publicUrls.length) throw new HttpError(400, '공개 주소가 없습니다');
+  if (only && !app.config.publicUrls.some((u) => cfHost(u) === only)) throw new HttpError(400, `이 앱의 공개 주소가 아닙니다: ${only}`);
+  if (!cfOn()) throw new HttpError(400, 'Cloudflare API 토큰을 설정에서 먼저 저장하세요');
+  for (const u of app.config.publicUrls) if (!only || cfHost(u) === only) audit('cloudflare.publish', app.slug, { hostname: cfHost(u), port: app.config.port });
   return cfAppStatus(app);
 });
 
@@ -1818,16 +1866,27 @@ server.patch('/api/apps/:slug', async (req) => {
   if (typeof b.name === 'string' && b.name.trim()) app.name = b.name.trim();
   let redeploy = false;
   let cloudflare: 'published' | 'removed' | null = null;
+  let published: string[] = [];
+  let removed: string[] = [];
   if (b.config && typeof b.config === 'object') {
     for (const k of ['installCmd', 'buildCmd', 'startCmd', 'runtimeVersion', 'rootDir', 'branch', 'repoUrl'] as const) if (k in b.config && b.config[k] !== app.config[k]) redeploy = true;
-    const oldHost = cfHost(app.config.publicUrl);
-    app.config = { ...app.config, ...b.config };
-    const newHost = cfHost(app.config.publicUrl);
-    if (settings.cloudflareToken && cfTunnel() && newHost !== oldHost) cloudflare = newHost ? 'published' : 'removed';
+    const oldUrls = app.config.publicUrls;
+    const oldPort = app.config.port;
+    const urls = resolveUrls(b.config, app.config);
+    const { publicUrl: _p, publicUrls: _u, ...rest } = b.config;
+    app.config = { ...app.config, ...rest, publicUrls: urls, publicUrl: urls[0] ?? '' };
+    if (cfOn()) {
+      const oldHosts = oldUrls.map(cfHost);
+      const newHosts = urls.map(cfHost);
+      const portChanged = app.config.port !== oldPort;
+      published = newHosts.filter((h) => portChanged || !oldHosts.includes(h));
+      removed = oldHosts.filter((h) => !newHosts.includes(h));
+      cloudflare = published.length ? 'published' : removed.length ? 'removed' : null;
+    }
   }
   audit('app.update', app.slug, Object.keys(b.config ?? {}));
   refresh('apps');
-  return { app: appSummary(app), redeploy, cloudflare, warnings: [] };
+  return { app: appSummary(app), redeploy, cloudflare, published, removed, warnings: [] as string[] };
 });
 
 server.get('/api/apps/:slug/detect', async (req) => {

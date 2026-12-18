@@ -2,7 +2,7 @@ import { Archive, Bell, Download, Gauge, GitBranch, HardDrive, KeyRound, Play, R
 import { Children, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { DangerDialog, JobDialog } from '../components/Dialogs';
 import type { Me } from '../components/Layout';
-import { modeText, normalizeUrl } from '../components/shared';
+import { PublicUrlsInput, cleanUrls, hasDupes, modeText } from '../components/shared';
 import { Button, CopyField, Field, Fold, Notice, Segmented, Toggle, cx, toast, useAction, useConfirm } from '../components/ui';
 import { api, errorText } from '../lib/api';
 import { josa } from '../lib/format';
@@ -73,8 +73,10 @@ export function AppSettings({ app, me, reload }: { app: AppDetailData; me: Me; r
   const save = async () => {
     setSaving(true);
     try {
-      const r = await api.patch<{ redeploy: boolean }>(`/api/apps/${app.slug}`, { name, config: { ...c, publicUrl: normalizeUrl(c.publicUrl) } });
+      const urls = cleanUrls(c.publicUrls ?? []);
+      const r = await api.patch<{ redeploy: boolean; warnings?: string[] }>(`/api/apps/${app.slug}`, { name, config: { ...c, publicUrls: urls, publicUrl: urls[0] ?? '' } });
       toast.ok('저장했습니다');
+      if (r.warnings?.length) toast.error(r.warnings.join('\n'));
       reload();
       if (r.redeploy && (await confirm({ title: '새 설정으로 다시 배포할까요?', body: '저장소, 브랜치, 명령, 런타임 변경은 다시 배포해야 반영됩니다.', confirm: '배포' }))) {
         const d = await api.post<{ id: number }>(`/api/apps/${app.slug}/deploy`, { trigger: 'config' });
@@ -107,10 +109,10 @@ export function AppSettings({ app, me, reload }: { app: AppDetailData; me: Me; r
           <Field label="포트" hint="127.0.0.1 에서만 열립니다">
             <input className="input mono" inputMode="numeric" value={c.port ?? ''} onChange={(e) => set('port', numOrNull(e.target.value.replace(/\D/g, '')))} placeholder="없음" />
           </Field>
-          <Field label="공개 주소" hint="cloudflared 로 연결한 도메인 (링크 표시용)">
-            <input className="input" value={c.publicUrl} onChange={(e) => set('publicUrl', e.target.value)} placeholder="https://app.example.com" />
-          </Field>
         </div>
+        <Field label="공개 주소" hint="cloudflared 로 연결한 도메인 (링크 표시용). 맨 위가 대표 주소입니다">
+          <PublicUrlsInput value={c.publicUrls ?? []} onChange={(v) => set('publicUrls', v)} idPrefix="settings-public-url" />
+        </Field>
         <Field label="GitHub 에 푸시하면">
           <Segmented
             value={c.deployMode}
@@ -455,7 +457,7 @@ export function AppSettings({ app, me, reload }: { app: AppDetailData; me: Me; r
           <Button size="sm" variant="ghost" onClick={() => (setC(app.config), setName(app.name))}>
             되돌리기
           </Button>
-          <Button size="sm" variant="primary" icon={<Save size={14} />} loading={saving} onClick={save}>
+          <Button size="sm" variant="primary" icon={<Save size={14} />} loading={saving} disabled={hasDupes(c.publicUrls ?? [])} onClick={save}>
             저장
           </Button>
         </div>

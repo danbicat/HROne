@@ -9,6 +9,7 @@ import { run } from '../../lib/exec.ts';
 import { appDataDir, appDir, PATHS, UNIT } from '../../lib/paths.ts';
 import { settings } from '../../lib/settings.ts';
 import type { App, AppConfig, EnvVar } from '../../lib/types.ts';
+import { hostsOf } from '../../lib/publicurls.ts';
 import { HttpError, rmrf } from '../../lib/util.ts';
 import * as appgit from '../../services/appgit.ts';
 import * as cloudflare from '../../services/cloudflare.ts';
@@ -51,6 +52,7 @@ export function appSummary(app: App) {
     branch: app.config.branch,
     port: app.config.port,
     publicUrl: app.config.publicUrl,
+    publicUrls: app.config.publicUrls,
     deployMode: app.config.deployMode,
     deployDelaySec: app.config.deployDelaySec,
     autostart: app.config.autostart,
@@ -185,16 +187,19 @@ export function registerApps(server: FastifyInstance) {
         q.run('INSERT OR REPLACE INTO app_links (app_id, database_id, prefix) VALUES (?, ?, ?)', created.id, db.id, normPrefix(l.prefix));
       }
     }
-    // Cloudflare 토큰이 있으면 공개 주소를 터널·DNS 에 연결한다. 실패해도 앱은 만들어 둔다
-    let cloudflareError: string | undefined;
-    const host = cloudflare.hostnameOf(created.config.publicUrl);
-    if (host && (await cloudflare.enabled())) {
-      try {
-        await cloudflare.publish({ slug: created.slug, port: created.config.port }, host, actor(req));
-      } catch (e) {
-        cloudflareError = errMsg(e);
+    // Cloudflare 토큰이 있으면 공개 주소를 터널·DNS 에 주소마다 따로 연결한다. 실패해도 앱은 만들어 둔다
+    const cfErrors: string[] = [];
+    const hosts = hostsOf(created.config.publicUrls);
+    if (hosts.length && (await cloudflare.enabled())) {
+      for (const host of hosts) {
+        try {
+          await cloudflare.publish({ slug: created.slug, port: created.config.port }, host, actor(req));
+        } catch (e) {
+          cfErrors.push(cloudflare.hostPrefixed(host, errMsg(e)));
+        }
       }
     }
+    const cloudflareError = cfErrors.length ? cfErrors.join(' / ') : undefined;
     const deployId = b.deployNow === false ? null : await deploy.requestDeploy(created.slug, { trigger: 'initial', actor: actor(req) });
     return { app: appSummary(apps.getApp(created.slug)), deployId, ...(cloudflareError ? { cloudflareError } : {}) };
   });
@@ -228,37 +233,38 @@ export function registerApps(server: FastifyInstance) {
     const { slug } = req.params as { slug: string };
     const b = (req.body ?? {}) as Body;
     const app = apps.getApp(slug);
-    // 공개 주소나 포트가 바뀌면 저장 전에 Cloudflare 에 먼저 연결한다 (실패하면 아무것도 저장하지 않음)
-    const touches = !!b.config && ('publicUrl' in b.config || 'port' in b.config);
-    const cfOn = touches && (await cloudflare.enabled());
-    const next = cfOn ? apps.normalizeConfig(b.config, app.config) : null;
+    // 공개 주소나 포트가 바뀌면 저장 전에 Cloudflare 에 먼저 연결한다 (실패하면 아무것도 저장하지 않음).
+    // 검증(형식·중복·개수)은 Cloudflare 를 부르기 전에 끝낸다
+    const touches = !!b.config && ('publicUrl' in b.config || 'publicUrls' in b.config || 'port' in b.config);
+    const next = touches ? apps.normalizeConfig(b.config, app.config) : null;
+    const cfOn = !!next && (await cloudflare.enabled());
     const port = next?.port ?? app.config.port;
-    const oldHost = cloudflare.hostnameOf(app.config.publicUrl);
-    const host = next ? cloudflare.hostnameOf(next.publicUrl) : null;
-    const repoint = !!host && (host !== oldHost || port !== app.config.port);
-    if (repoint && host) await cloudflare.publish({ slug, port }, host, actor(req), { previousPort: app.config.port });
+    const plan = cfOn && next ? cloudflare.planHostSync(app.config.publicUrls, next.publicUrls, app.config.port, port) : { publish: [], remove: [] };
+    const done = plan.publish.length ? await cloudflare.publishAll({ slug, port }, plan.publish, actor(req), { previousPort: app.config.port }) : [];
     let r: Awaited<ReturnType<typeof apps.updateApp>>;
     try {
       r = await apps.updateApp(slug, { name: b.name, config: b.config }, actor(req));
     } catch (e) {
-      // 저장이 실패했으면 Cloudflare 쪽도 원래대로 되돌린다
-      if (repoint && host) {
-        if (host !== oldHost) await cloudflare.unpublish(host, { slug, actor: actor(req) }).catch(() => {});
-        else if (app.config.port) await cloudflare.publish({ slug, port: app.config.port }, host, null, { previousPort: port }).catch(() => {});
+      // 저장이 실패했으면 이 요청이 바꾼 Cloudflare 설정만 원래대로 되돌린다
+      if (done.length) {
+        const failed = await cloudflare.revert(done, slug, actor(req)).catch(() => done.map((d) => d.hostname));
+        if (failed.length) throw new HttpError(e instanceof HttpError ? e.status : 500, errMsg(e) + cloudflare.revertFailureSuffix(failed));
       }
       throw e;
     }
     const warnings: string[] = [];
-    let cloudflareRes: 'published' | 'removed' | null = repoint ? 'published' : null;
-    if (cfOn && oldHost && oldHost !== host) {
+    const removed: string[] = [];
+    for (const oldHost of plan.remove) {
       try {
         await cloudflare.unpublish(oldHost, { slug, actor: actor(req), onlyIfService: app.config.port ? `http://127.0.0.1:${app.config.port}` : undefined });
-        if (!host) cloudflareRes = 'removed';
+        removed.push(oldHost);
       } catch (e) {
         warnings.push(`이전 주소(${oldHost}) 의 Cloudflare 연결을 지우지 못했습니다: ${errMsg(e)}`);
       }
     }
-    return { app: appSummary(r.app), redeploy: r.redeploy, cloudflare: cloudflareRes, warnings };
+    const published = done.map((d) => d.hostname);
+    const cloudflareRes = published.length ? 'published' : removed.length ? 'removed' : null;
+    return { app: appSummary(r.app), redeploy: r.redeploy, cloudflare: cloudflareRes, published, removed, warnings };
   });
 
   server.get('/api/apps/:slug/detect', async (req) => {
@@ -467,10 +473,9 @@ export function registerApps(server: FastifyInstance) {
       if (!linkedIds.has(getDb(s).id)) throw new HttpError(400, `${s} 는 이 앱에 연결된 DB 가 아닙니다`);
     }
     // 공개 주소의 터널 규칙과 DNS 를 지운다 (실패해도 삭제는 계속한다)
-    const host = cloudflare.hostnameOf(app.config.publicUrl);
-    const cfHost = host && (await cloudflare.enabled()) ? host : null;
+    const cfHosts = (await cloudflare.enabled()) ? hostsOf(app.config.publicUrls) : [];
     const res = await apps.terminateApp(slug, { backup: b.backup !== false }, actor(req), (a) => backupAppData(a, 'terminate', true));
-    if (cfHost) {
+    for (const cfHost of cfHosts) {
       await cloudflare.unpublish(cfHost, { slug, actor: actor(req), onlyIfService: app.config.port ? `http://127.0.0.1:${app.config.port}` : undefined }).catch((e) => {
         log.warn(`app ${slug}: Cloudflare 공개 주소 해제 실패 (${cfHost}): ${errMsg(e)}`);
       });

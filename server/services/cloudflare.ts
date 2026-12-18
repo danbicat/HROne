@@ -3,7 +3,8 @@ import { audit, type Actor } from '../lib/audit.ts';
 import { tryRun } from '../lib/exec.ts';
 import { errMsg, log } from '../lib/log.ts';
 import { settings } from '../lib/settings.ts';
-import { HttpError } from '../lib/util.ts';
+import { hostnameOf, hostsOf } from '../lib/publicurls.ts';
+import { HttpError, KeyedMutex } from '../lib/util.ts';
 import { listApps, usedPorts } from './apps.ts';
 
 // Cloudflare 토큰으로 cloudflared 터널의 공개 호스트 이름(ingress)과 DNS CNAME 을 관리한다.
@@ -138,17 +139,26 @@ export function targetRule(ingress: IngressRule[] | undefined, hostname: string)
 
 const isTarget = (r: IngressRule, h: string) => !r.path && (r.hostname ?? '').toLowerCase() === h;
 
-/** 경로 없는 같은 호스트 규칙을 빼고, 새 규칙을 catch-all 앞에 넣는다. 경로 규칙은 그대로 둔다 */
-export function upsertIngress(ingress: IngressRule[] | undefined, hostname: string, service: string): IngressRule[] {
-  const h = hostname.toLowerCase();
-  const list = (ingress ?? []).filter((r) => !isTarget(r, h));
-  const rule: IngressRule = { hostname, service };
+/** 규칙을 catch-all(호스트 없는 첫 규칙) 앞에 넣는다. catch-all 이 없으면 끝에 붙이고 404 를 덧붙인다 */
+function insertRule(list: IngressRule[], rule: IngressRule): IngressRule[] {
   const idx = list.findIndex((r) => !r.hostname);
   if (idx >= 0) {
     list.splice(idx, 0, rule);
     return list;
   }
   return [...list, rule, { service: CATCH_ALL }];
+}
+
+/** 경로 없는 같은 호스트 규칙을 빼고, 새 규칙을 catch-all 앞에 넣는다. 경로 규칙은 그대로 둔다 */
+export function upsertIngress(ingress: IngressRule[] | undefined, hostname: string, service: string): IngressRule[] {
+  const h = hostname.toLowerCase();
+  return insertRule((ingress ?? []).filter((r) => !isTarget(r, h)), { hostname, service });
+}
+
+/** 발행 전에 있던 규칙(originRequest 포함)을 통째로 되돌린다. 경로 규칙과 catch-all 위치는 그대로 둔다 */
+export function restoreIngress(ingress: IngressRule[] | undefined, before: IngressRule): IngressRule[] {
+  const h = (before.hostname ?? '').toLowerCase();
+  return insertRule((ingress ?? []).filter((r) => !isTarget(r, h)), before);
 }
 
 export function removeIngress(ingress: IngressRule[] | undefined, hostname: string): IngressRule[] {
@@ -182,17 +192,8 @@ export function zoneCandidates(hostname: string): string[] {
   return out;
 }
 
-/** 공개 주소에서 호스트 이름만 뽑는다. 비어 있으면 null */
-export function hostnameOf(publicUrl: string): string | null {
-  const s = (publicUrl ?? '').trim();
-  if (!s) return null;
-  try {
-    const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
-    return u.hostname.toLowerCase() || null;
-  } catch {
-    return null;
-  }
-}
+// hostnameOf 는 apps.ts 와 순환하지 않도록 lib/publicurls.ts 에 있다
+export { hostnameOf } from '../lib/publicurls.ts';
 
 async function cf<T>(token: string, method: 'GET' | 'PUT' | 'POST' | 'DELETE', p: string, body?: unknown): Promise<T> {
   const base = process.env.HRONE_CF_API || API_DEFAULT;
@@ -313,13 +314,28 @@ export async function status(): Promise<CloudflareStatus> {
   return out;
 }
 
-export async function appStatus(app: AppRef & { publicUrl: string }): Promise<AppCfStatus> {
-  const token = settings.cloudflareToken();
-  const tunnel = token ? await findTunnel() : null;
-  return appStatusWith(token && tunnel ? { token, tunnel } : null, app);
+export interface HostCfStatus extends AppCfStatus {
+  /** 목록에 적힌 공개 주소 그대로 */
+  url: string;
 }
 
-/** 토큰과 터널이 있을 때 앱의 공개 주소가 터널 규칙과 DNS 에 어떻게 연결돼 있는지 본다 (ctx 가 null 이면 자동 연결 꺼짐) */
+/** 앱 전체 상태: 대표 주소의 필드는 예전 그대로, 주소별 상태는 hosts (목록 순서) */
+export interface AppCfStatuses extends HostCfStatus {
+  hosts: HostCfStatus[];
+}
+
+/** 이 앱의 공개 주소 하나만 본다 (publicUrl 이 비어 있으면 상태 없음) */
+export async function appStatus(app: AppRef & { publicUrl: string }): Promise<AppCfStatus> {
+  return appStatusWith(await optionalContext(), app);
+}
+
+async function optionalContext(): Promise<CfContext | null> {
+  const token = settings.cloudflareToken();
+  const tunnel = token ? await findTunnel() : null;
+  return token && tunnel ? { token, tunnel } : null;
+}
+
+/** 토큰과 터널이 있을 때 주소 하나가 터널 규칙과 DNS 에 어떻게 연결돼 있는지 본다 (ctx 가 null 이면 자동 연결 꺼짐) */
 export async function appStatusWith(ctx: CfContext | null, app: AppRef & { publicUrl: string }): Promise<AppCfStatus> {
   const hostname = hostnameOf(app.publicUrl);
   const expectedService = app.port ? `http://127.0.0.1:${app.port}` : null;
@@ -353,6 +369,19 @@ export async function appStatusWith(ctx: CfContext | null, app: AppRef & { publi
   return out;
 }
 
+/** 앱의 모든 공개 주소 상태. Cloudflare 오류는 각 주소의 error 에 담고 던지지 않는다 */
+export async function appStatusesWith(ctx: CfContext | null, app: AppRef & { publicUrls: string[] }): Promise<AppCfStatuses> {
+  const hosts: HostCfStatus[] = await Promise.all(
+    app.publicUrls.map(async (url) => ({ ...(await appStatusWith(ctx, { slug: app.slug, port: app.port, publicUrl: url })), url })),
+  );
+  const primary: HostCfStatus = hosts[0] ?? { ...(await appStatusWith(ctx, { slug: app.slug, port: app.port, publicUrl: '' })), url: '' };
+  return { ...primary, hosts };
+}
+
+export async function appStatuses(app: AppRef & { publicUrls: string[] }): Promise<AppCfStatuses> {
+  return appStatusesWith(await optionalContext(), app);
+}
+
 export interface PublishOpts {
   /** 이 앱이 지금 규칙에 쓰고 있는 예전 포트 (교체 허용) */
   previousPort?: number | null;
@@ -360,8 +389,19 @@ export interface PublishOpts {
   usedPorts?: () => Map<number, string>;
 }
 
+/** publishWith 가 실제로 바꾼 것. 되돌릴 때 이것만 되돌린다 (손으로 만든 규칙을 채택만 했으면 아무것도 지우지 않는다) */
+export interface PublishResult {
+  hostname: string;
+  zoneId: string;
+  ingressChanged: boolean;
+  /** 이 발행이 덮어쓴 규칙 (없었으면 null) */
+  ingressBefore: IngressRule | null;
+  /** 이 발행이 만든 DNS 레코드 id (이미 있었으면 null) */
+  dnsCreatedId: string | null;
+}
+
 /** 토큰/터널을 주입해 발행한다 (순서: 포트 → 영역 → 설정 읽기 → 덮어쓰기 검사 → DNS 충돌 검사 → ingress PUT → DNS 생성) */
-export async function publishWith(ctx: CfContext, app: AppRef, hostname: string, opts: PublishOpts = {}) {
+export async function publishWith(ctx: CfContext, app: AppRef, hostname: string, opts: PublishOpts = {}): Promise<PublishResult> {
   if (!app.port) throw new HttpError(400, '포트가 없는 앱은 공개 주소를 연결할 수 없습니다');
   const service = `http://127.0.0.1:${app.port}`;
   const zone = await findZone(ctx.token, hostname);
@@ -376,28 +416,128 @@ export async function publishWith(ctx: CfContext, app: AppRef, hostname: string,
   const existing = targetRule(cfg.ingress, hostname);
   const ingressChanged = !(existing && sameService(existing.service, service));
   if (ingressChanged) await putConfig(ctx.token, ctx.tunnel, { ...cfg, ingress: upsertIngress(cfg.ingress, hostname, service) });
+  let dnsCreatedId: string | null = null;
   if (!hasMine) {
     try {
-      await cf(ctx.token, 'POST', `/zones/${zone.id}/dns_records`, {
+      const rec = await cf<{ id?: string } | null>(ctx.token, 'POST', `/zones/${zone.id}/dns_records`, {
         type: 'CNAME',
         name: hostname,
         content: tunnelTarget(ctx.tunnel),
         proxied: true,
         comment: `HROne ${app.slug}`,
       });
+      dnsCreatedId = rec?.id ?? null;
     } catch (e) {
       // DNS 를 못 만들었으면 ingress 도 되돌린다
       if (ingressChanged) await putConfig(ctx.token, ctx.tunnel, cfg).catch(() => {});
       throw e;
     }
   }
+  return { hostname, zoneId: zone.id, ingressChanged, ingressBefore: existing ?? null, dnsCreatedId };
+}
+
+/**
+ * publishWith 가 바꾼 것만 거꾸로 되돌린다: 규칙은 최신 설정을 다시 읽어 그 호스트의 규칙만 원래대로(없었으면 제거),
+ * DNS 는 이 발행이 만든 레코드만 지운다. 되돌리지 못한 호스트 목록을 돌려준다
+ */
+export async function revertWith(ctx: CfContext, done: PublishResult[]): Promise<string[]> {
+  const failed: string[] = [];
+  for (const r of [...done].reverse()) {
+    let ok = true;
+    if (r.ingressChanged) {
+      try {
+        const cfg = await getConfig(ctx.token, ctx.tunnel);
+        const ingress = r.ingressBefore ? restoreIngress(cfg.ingress, r.ingressBefore) : removeIngress(cfg.ingress, r.hostname);
+        await putConfig(ctx.token, ctx.tunnel, { ...cfg, ingress });
+      } catch (e) {
+        log.warn(`cloudflare revert ${r.hostname} ingress: ${errMsg(e)}`);
+        ok = false;
+      }
+    }
+    if (r.dnsCreatedId) {
+      try {
+        await cf(ctx.token, 'DELETE', `/zones/${r.zoneId}/dns_records/${r.dnsCreatedId}`);
+      } catch (e) {
+        log.warn(`cloudflare revert ${r.hostname} dns: ${errMsg(e)}`);
+        ok = false;
+      }
+    }
+    if (!ok) failed.push(r.hostname);
+  }
+  return failed;
+}
+
+export const revertFailureSuffix = (failed: string[]) => (failed.length ? ` — 먼저 연결한 주소를 되돌리지 못했습니다: ${failed.join(', ')}` : '');
+
+/** 메시지에 호스트가 없으면 앞에 붙인다 */
+export function hostPrefixed(hostname: string, message: string): string {
+  return message.toLowerCase().includes(hostname.toLowerCase()) ? message : `${hostname}: ${message}`;
+}
+
+/** 실패한 주소 이름을 붙인 에러로 바꾼다 (Cloudflare 502 만 접두어를 붙인다. 상태 코드는 유지) */
+function withHost(e: unknown, hostname: string, failed: string[]): HttpError {
+  const status = e instanceof HttpError ? e.status : 502;
+  const msg = errMsg(e);
+  return new HttpError(status, (status === 502 ? hostPrefixed(hostname, msg) : msg) + revertFailureSuffix(failed));
+}
+
+/** 주소를 차례로 발행한다. 하나라도 실패하면 이미 연결한 주소를 되돌리고 그 에러를 던진다 */
+export async function publishAllWith(ctx: CfContext, app: AppRef, hostnames: string[], opts: PublishOpts = {}): Promise<PublishResult[]> {
+  if (hostnames.length && !app.port) throw new HttpError(400, '포트가 없는 앱은 공개 주소를 연결할 수 없습니다');
+  const done: PublishResult[] = [];
+  for (const host of hostnames) {
+    try {
+      done.push(await publishWith(ctx, app, host, opts));
+    } catch (e) {
+      throw withHost(e, host, await revertWith(ctx, done));
+    }
+  }
+  return done;
+}
+
+/** 터널 설정은 통째로 읽고 쓰므로 이 프로세스의 모든 터널 작업을 한 줄로 세운다 */
+const tunnelLock = new KeyedMutex();
+
+/** 잠금만 걸고 audit 는 하지 않는 발행 (ctx 를 직접 준다. 테스트와 publishAll 이 쓴다) */
+export function publishAllLocked(ctx: CfContext, app: AppRef, hostnames: string[], opts: PublishOpts = {}): Promise<PublishResult[]> {
+  return tunnelLock.run('tunnel', () => publishAllWith(ctx, app, hostnames, opts));
+}
+
+export async function publishAll(app: AppRef, hostnames: string[], actor: Actor | null = null, opts: PublishOpts = {}): Promise<PublishResult[]> {
+  return tunnelLock.run('tunnel', async () => {
+    const ctx = await context();
+    const done = await publishAllWith(ctx, app, hostnames, opts);
+    for (const r of done) {
+      audit(actor, 'cloudflare.publish', app.slug, { hostname: r.hostname, port: app.port });
+      log.info(`cloudflare publish ${r.hostname} -> ${app.slug}`);
+    }
+    return done;
+  });
 }
 
 export async function publish(app: AppRef, hostname: string, actor: Actor | null = null, opts: PublishOpts = {}) {
-  const ctx = await context();
-  await publishWith(ctx, app, hostname, opts);
-  audit(actor, 'cloudflare.publish', app.slug, { hostname, port: app.port });
-  log.info(`cloudflare publish ${hostname} -> ${app.slug}`);
+  await publishAll(app, [hostname], actor, opts);
+}
+
+/** publishAll 이 만든 결과를 되돌린다 (저장이 실패했을 때). 되돌리지 못한 호스트를 돌려준다 */
+export async function revert(done: PublishResult[], slug: string, actor: Actor | null = null): Promise<string[]> {
+  if (!done.length) return [];
+  return tunnelLock.run('tunnel', async () => {
+    const failed = await revertWith(await context(), done);
+    audit(actor, 'cloudflare.revert', slug, { hostnames: done.map((r) => r.hostname), failed });
+    return failed;
+  });
+}
+
+/** 저장해 둔 주소 목록과 포트가 바뀔 때 무엇을 연결하고 무엇을 지울지 정한다 */
+export function planHostSync(oldUrls: string[], newUrls: string[], oldPort: number | null, newPort: number | null): { publish: string[]; remove: string[] } {
+  const oldHosts = hostsOf(oldUrls);
+  const newHosts = hostsOf(newUrls);
+  const portChanged = oldPort !== newPort;
+  return {
+    publish: portChanged ? newHosts : newHosts.filter((h) => !oldHosts.includes(h)),
+    remove: oldHosts.filter((h) => !newHosts.includes(h)),
+  };
 }
 
 /** 경로 없는 규칙만 뺀다. onlyIfService 가 다르면 건드리지 않고, DNS 는 이 터널을 가리키는 CNAME 일 때만 지운다 */
@@ -414,7 +554,9 @@ export async function unpublishWith(ctx: CfContext, hostname: string, opts: { on
 }
 
 export async function unpublish(hostname: string, opts: { onlyIfService?: string; slug?: string; actor?: Actor | null } = {}) {
-  const ctx = await context();
-  await unpublishWith(ctx, hostname, { onlyIfService: opts.onlyIfService });
-  audit(opts.actor ?? null, 'cloudflare.unpublish', opts.slug ?? '', { hostname });
+  await tunnelLock.run('tunnel', async () => {
+    const ctx = await context();
+    await unpublishWith(ctx, hostname, { onlyIfService: opts.onlyIfService });
+    audit(opts.actor ?? null, 'cloudflare.unpublish', opts.slug ?? '', { hostname });
+  });
 }

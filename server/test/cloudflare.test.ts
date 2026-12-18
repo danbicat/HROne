@@ -3,12 +3,19 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, test } from 'node:test';
 import {
+  appStatusesWith,
   appStatusWith,
   hostnameOf,
+  hostPrefixed,
   localPort,
   parseTunnelToken,
+  planHostSync,
+  publishAllLocked,
+  publishAllWith,
   publishWith,
   removeIngress,
+  restoreIngress,
+  revertWith,
   sameService,
   unpublishWith,
   upsertIngress,
@@ -70,9 +77,15 @@ interface Stub {
   config: { ingress?: IngressRule[]; 'warp-routing'?: unknown } | null;
   records: { id: string; type: string; name: string; content: string; proxied?: boolean; comment?: string }[];
   calls: { method: string; path: string; body: unknown }[];
+  /** 이 이름의 DNS 생성(POST)은 실패시킨다 */
+  failDnsPost: Set<string>;
+  /** 설정 PUT 이 이 횟수 이상 들어온 뒤로는 모두 실패시킨다 (null 이면 안 실패) */
+  failPutsFrom: number | null;
+  puts: number;
+  seq: number;
 }
 
-const stub: Stub = { config: null, records: [], calls: [] };
+const stub: Stub = { config: null, records: [], calls: [], failDnsPost: new Set(), failPutsFrom: null, puts: 0, seq: 0 };
 let server: http.Server;
 
 before(async () => {
@@ -93,6 +106,8 @@ before(async () => {
     if (path === `/client/v4/accounts/acc1/cfd_tunnel/tun1/configurations`) {
       if (req.method === 'GET') return send(200, { config: stub.config });
       if (req.method === 'PUT') {
+        stub.puts++;
+        if (stub.failPutsFrom !== null && stub.puts > stub.failPutsFrom) return send(500, null, false);
         stub.config = (body as { config: Stub['config'] }).config;
         return send(200, { config: stub.config });
       }
@@ -100,7 +115,8 @@ before(async () => {
     if (path === '/client/v4/zones/z1/dns_records') {
       if (req.method === 'GET') return send(200, stub.records.filter((r) => r.name === url.searchParams.get('name')));
       if (req.method === 'POST') {
-        const rec = { id: `r${stub.records.length + 1}`, ...(body as object) } as Stub['records'][number];
+        if (stub.failDnsPost.has((body as { name: string }).name)) return send(500, null, false);
+        const rec = { id: `n${++stub.seq}`, ...(body as object) } as Stub['records'][number];
         stub.records.push(rec);
         return send(200, rec);
       }
@@ -126,6 +142,9 @@ function reset(config: Stub['config'], records: Stub['records'] = []) {
   stub.config = config;
   stub.records = records;
   stub.calls = [];
+  stub.failDnsPost = new Set();
+  stub.failPutsFrom = null;
+  stub.puts = 0;
 }
 
 const puts = () => stub.calls.filter((c) => c.method === 'PUT');
@@ -310,4 +329,164 @@ test('appStatusWith: 연결됨 / localhost 도 연결됨 / 포트 다름 / 터�
   assert.equal(st.enabled, false);
   assert.equal(st.hostname, 'todo.danbi.cat');
   assert.equal(st.ingress, null);
+});
+
+// ----- 여러 공개 주소 -----
+
+const APP = { slug: 'shop', port: 4010 };
+const NO_USED = { usedPorts: () => new Map<number, string>() };
+const cnameOf = (name: string, id = 'c1') => ({ id, type: 'CNAME', name, content: TARGET });
+const hostRules = () => (stub.config?.ingress ?? []).filter((r) => r.hostname).map((r) => r.hostname);
+
+test('planHostSync: 추가, 제거, 순서만 바뀜은 아무것도 안 함, 포트가 바뀌면 전부 다시 연결', () => {
+  assert.deepEqual(planHostSync(['https://a.danbi.cat'], ['https://a.danbi.cat', 'https://b.danbi.cat'], 4010, 4010), { publish: ['b.danbi.cat'], remove: [] });
+  assert.deepEqual(planHostSync(['https://a.danbi.cat', 'https://b.danbi.cat'], ['https://a.danbi.cat'], 4010, 4010), { publish: [], remove: ['b.danbi.cat'] });
+  assert.deepEqual(planHostSync(['https://a.danbi.cat', 'https://b.danbi.cat'], ['https://B.danbi.cat/', 'https://a.danbi.cat'], 4010, 4010), { publish: [], remove: [] });
+  assert.deepEqual(planHostSync(['https://a.danbi.cat', 'https://b.danbi.cat'], ['https://a.danbi.cat', 'https://c.danbi.cat'], 4010, 4011), {
+    publish: ['a.danbi.cat', 'c.danbi.cat'],
+    remove: ['b.danbi.cat'],
+  });
+  assert.deepEqual(planHostSync([], [], null, 4010), { publish: [], remove: [] });
+});
+
+test('publishWith 결과: 손으로 만든 주소를 채택하면 아무것도 바꾸지 않은 것으로 돌려준다', async () => {
+  reset({ ingress: [{ hostname: 'a.danbi.cat', service: 'http://localhost:4010' }, { service: 'http_status:404' }] }, [cnameOf('a.danbi.cat')]);
+  const r = await publishWith(CTX, APP, 'a.danbi.cat', NO_USED);
+  assert.deepEqual(r, { hostname: 'a.danbi.cat', zoneId: 'z1', ingressChanged: false, ingressBefore: { hostname: 'a.danbi.cat', service: 'http://localhost:4010' }, dnsCreatedId: null });
+  assert.equal(puts().length, 0);
+  assert.equal(posts().length, 0);
+});
+
+test('publishWith 결과: 새 주소는 규칙 변경과 만든 DNS id 를 돌려준다', async () => {
+  reset({ ingress: [{ service: 'http_status:404' }] });
+  const r = await publishWith(CTX, APP, 'new.danbi.cat', NO_USED);
+  assert.equal(r.ingressChanged, true);
+  assert.equal(r.ingressBefore, null);
+  assert.equal(r.zoneId, 'z1');
+  assert.ok(r.dnsCreatedId);
+  assert.deepEqual(stub.records.map((x) => x.id), [r.dnsCreatedId]);
+});
+
+test('publishAllWith: 두 번째 주소의 DNS 충돌이면 첫 번째 주소의 규칙과 CNAME 을 되돌린다', async () => {
+  reset({ ingress: [{ service: 'http_status:404' }], 'warp-routing': { enabled: false } }, [{ id: 'x1', type: 'A', name: 'b.danbi.cat', content: '1.2.3.4' }]);
+  await assert.rejects(publishAllWith(CTX, APP, ['a.danbi.cat', 'b.danbi.cat'], NO_USED), (e: Error & { status?: number }) => {
+    assert.equal(e.status, 409);
+    assert.equal(e.message, 'b.danbi.cat 에 이미 다른 DNS 레코드가 있습니다 (A 1.2.3.4)');
+    return true;
+  });
+  assert.deepEqual(stub.config, { ingress: [{ service: 'http_status:404' }], 'warp-routing': { enabled: false } });
+  assert.deepEqual(stub.records.map((r) => r.id), ['x1']);
+});
+
+test('publishAllWith 회귀: 채택만 한 손수 만든 규칙과 DNS 는 뒤 주소가 실패해도 남는다', async () => {
+  const hand = { hostname: 'rewards.danbi.cat', service: 'http://127.0.0.1:4010', originRequest: { noTLSVerify: true } };
+  reset({ ingress: [hand, { service: 'http_status:404' }] }, [cnameOf('rewards.danbi.cat', 'hand1'), { id: 'x1', type: 'A', name: 'bad.danbi.cat', content: '9.9.9.9' }]);
+  await assert.rejects(publishAllWith(CTX, APP, ['rewards.danbi.cat', 'bad.danbi.cat'], NO_USED), (e: Error & { status?: number }) => e.status === 409);
+  assert.deepEqual(stub.config, { ingress: [hand, { service: 'http_status:404' }] });
+  assert.deepEqual(stub.records.map((r) => r.id).sort(), ['hand1', 'x1']);
+  assert.equal(puts().length, 0);
+  assert.equal(deletes().length, 0);
+});
+
+test('revertWith: 덮어쓴 예전 포트 규칙을 originRequest 까지 그대로 되돌리고 만든 CNAME 만 지운다', async () => {
+  const old = { hostname: 'a.danbi.cat', service: 'http://127.0.0.1:4000', originRequest: { noTLSVerify: true } };
+  const other = { hostname: 'keep.danbi.cat', service: 'http://127.0.0.1:4500' };
+  reset({ ingress: [old, other, { service: 'http_status:404' }] }, [{ id: 'keep1', type: 'TXT', name: 'keep.danbi.cat', content: 'verify' }]);
+  const r = await publishWith(CTX, APP, 'a.danbi.cat', { previousPort: 4000, ...NO_USED });
+  assert.equal(r.ingressChanged, true);
+  assert.deepEqual(r.ingressBefore, old);
+  assert.ok(r.dnsCreatedId);
+  // 다른 곳에서 설정이 바뀌어도 이 호스트 규칙만 되돌린다
+  stub.config = { ingress: [...stub.config!.ingress!.slice(0, -1), { hostname: 'later.danbi.cat', service: 'http://127.0.0.1:4600' }, { service: 'http_status:404' }] };
+  const failed = await revertWith(CTX, [r]);
+  assert.deepEqual(failed, []);
+  assert.ok((stub.config?.ingress ?? []).some((x) => x.hostname === 'later.danbi.cat'));
+  assert.deepEqual((stub.config?.ingress ?? []).find((x) => x.hostname === 'a.danbi.cat'), old);
+  assert.equal(stub.config?.ingress?.at(-1)?.hostname, undefined);
+  assert.deepEqual(stub.records.map((x) => x.id), ['keep1']);
+});
+
+test('restoreIngress: 경로 규칙과 catch-all 위치를 지킨다', () => {
+  const before: IngressRule = { hostname: 'x.danbi.cat', service: 'http://127.0.0.1:4000', originRequest: { a: 1 } };
+  const ingress: IngressRule[] = [
+    { hostname: 'x.danbi.cat', path: '/api/*', service: 'http://127.0.0.1:9' },
+    { hostname: 'x.danbi.cat', service: 'http://127.0.0.1:4010' },
+    { service: 'http_status:404' },
+  ];
+  assert.deepEqual(restoreIngress(ingress, before), [ingress[0], before, ingress[2]]);
+  assert.deepEqual(restoreIngress(undefined, before), [before, { service: 'http_status:404' }]);
+});
+
+test('appStatusesWith: 주소마다 다른 상태, 대표 필드는 첫 주소와 같다', async () => {
+  reset({ ingress: [{ hostname: 'a.danbi.cat', service: 'http://127.0.0.1:4010' }, { service: 'http_status:404' }] }, [cnameOf('a.danbi.cat')]);
+  const st = await appStatusesWith(CTX, { ...APP, publicUrls: ['https://a.danbi.cat', 'https://b.danbi.cat'] });
+  assert.equal(st.hosts.length, 2);
+  assert.equal(st.hosts[0]!.url, 'https://a.danbi.cat');
+  assert.equal(st.hosts[0]!.ingress, 'ok');
+  assert.equal(st.hosts[0]!.dns, 'ok');
+  assert.equal(st.hosts[1]!.url, 'https://b.danbi.cat');
+  assert.equal(st.hosts[1]!.ingress, 'missing');
+  assert.equal(st.hosts[1]!.dns, 'missing');
+  assert.equal(st.url, 'https://a.danbi.cat');
+  assert.equal(st.hostname, 'a.danbi.cat');
+  assert.equal(st.ingress, 'ok');
+  assert.equal(st.enabled, true);
+});
+
+test('appStatusesWith: 주소가 없으면 hosts 비어 있고 대표 필드는 비어 있다, ctx 가 없으면 enabled=false', async () => {
+  reset({ ingress: [{ service: 'http_status:404' }] });
+  const empty = await appStatusesWith(CTX, { ...APP, publicUrls: [] });
+  assert.deepEqual(empty.hosts, []);
+  assert.equal(empty.url, '');
+  assert.equal(empty.hostname, null);
+  assert.equal(empty.ingress, null);
+  assert.equal(empty.dns, null);
+  assert.equal(empty.expectedService, 'http://127.0.0.1:4010');
+  assert.equal(stub.calls.length, 0);
+
+  const off = await appStatusesWith(null, { ...APP, publicUrls: ['https://a.danbi.cat', 'https://b.danbi.cat'] });
+  assert.equal(off.enabled, false);
+  assert.equal(off.hosts.length, 2);
+  assert.deepEqual(off.hosts.map((h) => [h.url, h.hostname, h.ingress, h.dns, h.enabled]), [
+    ['https://a.danbi.cat', 'a.danbi.cat', null, null, false],
+    ['https://b.danbi.cat', 'b.danbi.cat', null, null, false],
+  ]);
+  assert.equal(stub.calls.length, 0);
+});
+
+test('Cloudflare 오류는 주소 이름을 앞에 붙이되 이미 들어 있으면 붙이지 않는다', async () => {
+  assert.equal(hostPrefixed('a.danbi.cat', 'Cloudflare: nope'), 'a.danbi.cat: Cloudflare: nope');
+  assert.equal(hostPrefixed('a.danbi.cat', 'A.danbi.cat 에 이미 다른 DNS 레코드가 있습니다'), 'A.danbi.cat 에 이미 다른 DNS 레코드가 있습니다');
+  reset({ ingress: [{ service: 'http_status:404' }] });
+  stub.failDnsPost.add('b.danbi.cat');
+  await assert.rejects(publishAllWith(CTX, APP, ['a.danbi.cat', 'b.danbi.cat'], NO_USED), (e: Error & { status?: number }) => {
+    assert.equal(e.status, 502);
+    assert.equal(e.message, 'b.danbi.cat: Cloudflare: nope');
+    return true;
+  });
+  assert.deepEqual(hostRules(), []);
+  assert.deepEqual(stub.records, []);
+});
+
+test('되돌리지 못한 주소는 에러 메시지 끝에 알려 준다', async () => {
+  reset({ ingress: [{ service: 'http_status:404' }] });
+  stub.failPutsFrom = 1; // 첫 주소의 PUT 만 성공하고 그 뒤 PUT 은 전부 실패
+  await assert.rejects(publishAllWith(CTX, APP, ['a.danbi.cat', 'b.danbi.cat'], NO_USED), (e: Error & { status?: number }) => {
+    assert.equal(e.status, 502);
+    assert.equal(e.message, 'b.danbi.cat: Cloudflare: nope — 먼저 연결한 주소를 되돌리지 못했습니다: a.danbi.cat');
+    return true;
+  });
+  // 규칙은 못 지웠어도 만든 CNAME 은 지운다
+  assert.deepEqual(stub.records, []);
+});
+
+test('동시에 두 앱을 발행해도 둘 다 터널 설정에 남는다 (터널 작업은 한 줄로 실행)', async () => {
+  reset({ ingress: [{ service: 'http_status:404' }] });
+  await Promise.all([
+    publishAllLocked(CTX, { slug: 'one', port: 4010 }, ['a.danbi.cat', 'b.danbi.cat'], NO_USED),
+    publishAllLocked(CTX, { slug: 'two', port: 4011 }, ['c.danbi.cat', 'd.danbi.cat'], NO_USED),
+  ]);
+  assert.deepEqual(hostRules().sort(), ['a.danbi.cat', 'b.danbi.cat', 'c.danbi.cat', 'd.danbi.cat']);
+  assert.equal(stub.config?.ingress?.at(-1)?.service, 'http_status:404');
+  assert.equal(stub.records.length, 4);
 });

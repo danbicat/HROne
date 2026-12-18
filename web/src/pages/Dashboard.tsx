@@ -19,6 +19,7 @@ export interface AppSummary {
   branch: string;
   port: number | null;
   publicUrl: string;
+  publicUrls: string[];
   deployMode: 'auto' | 'delay' | 'manual';
   deployDelaySec: number;
   autostart: boolean;

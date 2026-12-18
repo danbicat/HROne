@@ -22,7 +22,7 @@ import { AreaChart } from '../components/Charts';
 import { EnvEditor } from '../components/EnvEditor';
 import { FileBrowser } from '../components/FileBrowser';
 import { DeployLog, LogViewer } from '../components/LogViewer';
-import { AppPower, DeployBadge, PendingDeploy, TRIGGER, hostOf, modeText, normalizeUrl, type Deploy } from '../components/shared';
+import { AppPower, DeployBadge, PendingDeploy, TRIGGER, PublicUrlsInput, cleanUrls, hasDupes, hostOf, modeText, type Deploy } from '../components/shared';
 import {
   Badge,
   Button,
@@ -71,6 +71,7 @@ export interface AppConfig {
   allowInstallScripts: boolean;
   port: number | null;
   publicUrl: string;
+  publicUrls: string[];
   writeDotenv: boolean;
   deployMode: 'auto' | 'delay' | 'manual';
   deployDelaySec: number;
@@ -189,7 +190,8 @@ export function AppDetail({ slug, me }: { slug: string; me: Me }) {
 
 // ---------- 개요 ----------
 
-interface AppCfStatus {
+interface HostStatus {
+  url: string;
   enabled: boolean;
   hostname: string | null;
   expectedService: string | null;
@@ -200,41 +202,44 @@ interface AppCfStatus {
   error: string | null;
 }
 
-/** 공개 주소가 Cloudflare 터널·DNS 에 제대로 연결돼 있는지 한 줄로 보여 준다 (토큰과 터널이 있을 때만) */
-function CloudflareLine({ slug }: { slug: string }) {
-  const st = useApi<AppCfStatus>(`/api/apps/${slug}/cloudflare`);
+interface AppCfStatus extends HostStatus {
+  hosts: HostStatus[];
+}
+
+/** 공개 주소 하나가 Cloudflare 터널·DNS 에 제대로 연결돼 있는지 한 줄로 보여 준다 (토큰과 터널이 있을 때만) */
+function CloudflareLine({ slug, s, reload }: { slug: string; s: HostStatus | undefined; reload: () => void }) {
   const { busy, run } = useAction();
-  const d = st.data;
-  if (!d || !d.enabled || !d.hostname) return null;
-  const linked = d.ingress === 'ok' && d.dns === 'ok';
-  const conflict = d.dns === 'conflict';
-  const label = d.error
-    ? d.error
+  if (!s || !s.enabled || !s.hostname) return null;
+  const host = s.hostname;
+  const linked = s.ingress === 'ok' && s.dns === 'ok';
+  const conflict = s.dns === 'conflict';
+  const label = s.error
+    ? s.error
     : conflict
-      ? `DNS 충돌 (${d.dnsRecord})`
-      : d.ingress === 'missing'
+      ? `DNS 충돌 (${s.dnsRecord})`
+      : s.ingress === 'missing'
         ? '터널에 없음'
-        : d.ingress === 'other'
-          ? `포트 다름 (${d.ingressService})`
-          : d.dns === 'missing'
+        : s.ingress === 'other'
+          ? `포트 다름 (${s.ingressService})`
+          : s.dns === 'missing'
             ? 'DNS 없음'
             : 'Cloudflare 연결됨';
-  const tone = linked ? 'bg-ok-dot' : conflict || d.error ? 'bg-bad-dot' : 'bg-warn-dot';
+  const tone = linked ? 'bg-ok-dot' : conflict || s.error ? 'bg-bad-dot' : 'bg-warn-dot';
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-footnote">
       <span className="inline-flex min-w-0 items-center gap-2 text-fg-2">
         <span className={cx('h-2 w-2 shrink-0 rounded-full', tone)} />
-        <span className={cx('break-words', conflict || d.error ? 'text-bad' : linked ? '' : 'text-warn')}>{label}</span>
+        <span className={cx('break-words', conflict || s.error ? 'text-bad' : linked ? '' : 'text-warn')}>{label}</span>
       </span>
       {!linked && !conflict && (
         <Button
           size="sm"
           variant="secondary"
-          loading={busy === 'c'}
+          loading={busy === `c:${host}`}
           onClick={() =>
-            run('c', async () => {
-              await api.post(`/api/apps/${slug}/cloudflare/sync`);
-              st.reload();
+            run(`c:${host}`, async () => {
+              await api.post(`/api/apps/${slug}/cloudflare/sync`, { hostname: host });
+              reload();
               toast.ok('Cloudflare 에 연결했습니다');
             })
           }
@@ -246,24 +251,28 @@ function CloudflareLine({ slug }: { slug: string }) {
   );
 }
 
-/** 공개 주소(배포 도메인)를 개요에서 바로 고친다. 설정 → 기본의 공개 주소와 같은 값 */
+/** 공개 주소(배포 도메인)를 개요에서 바로 고친다. 설정 → 기본의 공개 주소와 같은 값. 주소나 포트가 바뀌면 처음부터 다시 그린다 */
 function PublicUrlEditor({ app, reload }: { app: AppDetailData; reload: () => void }) {
+  const urls = app.publicUrls ?? [];
+  return <PublicUrlCard key={`${urls.join(',')}:${app.port}`} app={app} urls={urls} reload={reload} />;
+}
+
+function PublicUrlCard({ app, urls, reload }: { app: AppDetailData; urls: string[]; reload: () => void }) {
   const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState(app.publicUrl);
+  const [value, setValue] = useState<string[]>(urls);
   const [saving, setSaving] = useState(false);
-  useEffect(() => {
-    if (!editing) setValue(app.publicUrl);
-  }, [app.publicUrl, editing]);
+  const cf = useApi<AppCfStatus>(urls.length ? `/api/apps/${app.slug}/cloudflare` : null);
 
   const save = async () => {
-    const next = normalizeUrl(value);
-    if (next === app.publicUrl) return setEditing(false);
+    const next = cleanUrls(value);
+    if (next.length === urls.length && next.every((u, i) => u === urls[i])) return setEditing(false);
     setSaving(true);
     try {
-      const r = await api.patch<{ cloudflare: 'published' | 'removed' | null; warnings: string[] }>(`/api/apps/${app.slug}`, { config: { publicUrl: next } });
+      const r = await api.patch<{ published?: string[]; removed?: string[]; warnings?: string[] }>(`/api/apps/${app.slug}`, { config: { publicUrls: next } });
       if (r.warnings?.length) toast.error(r.warnings.join('\n'));
-      else if (r.cloudflare === 'published') toast.ok('공개 주소를 저장하고 Cloudflare 에 연결했습니다');
-      else toast.ok(next ? '공개 주소를 저장했습니다' : '공개 주소를 지웠습니다');
+      else if (r.published?.length) toast.ok('공개 주소를 저장하고 Cloudflare 에 연결했습니다');
+      else if (r.removed?.length) toast.ok('공개 주소를 저장하고 Cloudflare 연결을 지웠습니다');
+      else toast.ok(next.length ? '공개 주소를 저장했습니다' : '공개 주소를 지웠습니다');
       setEditing(false);
       reload();
     } catch (e) {
@@ -277,58 +286,78 @@ function PublicUrlEditor({ app, reload }: { app: AppDetailData; reload: () => vo
     return (
       <form
         className="space-y-2"
+        onKeyDown={(e) => e.key === 'Escape' && !saving && setEditing(false)}
         onSubmit={(e) => {
           e.preventDefault();
-          void save();
+          if (!hasDupes(value)) void save();
         }}
       >
-        <label className="label" htmlFor="public-url">
+        <label className="label" htmlFor="public-url-0">
           공개 주소
         </label>
-        <div className="flex flex-wrap gap-2">
-          <input
-            id="public-url"
-            className="input min-w-0 flex-1 basis-56"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            onKeyDown={(e) => e.key === 'Escape' && setEditing(false)}
-            placeholder="https://app.example.com"
-            inputMode="url"
-            autoCapitalize="none"
-            autoFocus
-          />
-          <div className="flex gap-2">
-            <Button type="submit" variant="primary" loading={saving}>
-              저장
-            </Button>
-            <Button variant="secondary" onClick={() => setEditing(false)} disabled={saving}>
-              취소
-            </Button>
-          </div>
+        <PublicUrlsInput value={value} onChange={setValue} autoFocus idPrefix="public-url" />
+        <div className="flex gap-2 pt-1">
+          <Button type="submit" variant="primary" loading={saving} disabled={hasDupes(value)}>
+            저장
+          </Button>
+          <Button variant="secondary" onClick={() => setEditing(false)} disabled={saving}>
+            취소
+          </Button>
         </div>
-        <div className="hint !mt-1">cloudflared 등으로 연결한 도메인. https:// 는 빼고 써도 됩니다. 비우면 링크가 사라집니다.</div>
+        <div className="hint !mt-1">cloudflared 등으로 연결한 도메인. https:// 는 빼고 써도 됩니다. 맨 위 주소가 대표 주소로 목록과 링크에 나옵니다.</div>
+        {cf.data?.enabled && <div className="hint !mt-1">저장하면 새 주소는 Cloudflare 에 연결하고, 뺀 주소는 연결을 지웁니다.</div>}
       </form>
     );
 
-  return app.publicUrl ? (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-3">
-        <a href={app.publicUrl} target="_blank" rel="noreferrer" className="inline-flex min-w-0 items-center gap-1.5 text-headline font-medium text-accent-2 hover:opacity-75">
-          <span className="truncate">{hostOf(app.publicUrl)}</span>
-          <ExternalLink size={15} className="shrink-0" />
-        </a>
-        <Button size="sm" variant="plain" icon={<Pencil size={14} />} onClick={() => setEditing(true)}>
-          수정
-        </Button>
-      </div>
-      <CloudflareLine key={`${app.publicUrl}:${app.port}`} slug={app.slug} />
+  return urls.length ? (
+    <div className="space-y-3">
+      {urls.map((u, i) => (
+        <div key={u} className="space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <span className="flex min-w-0 items-center gap-2">
+              <a
+                href={u}
+                target="_blank"
+                rel="noreferrer"
+                className={cx('inline-flex min-w-0 items-center gap-1.5 font-medium text-accent-2 hover:opacity-75', i === 0 ? 'text-headline' : 'text-body')}
+              >
+                <span className="truncate">{hostOf(u)}</span>
+                <ExternalLink size={i === 0 ? 15 : 14} className="shrink-0" />
+              </a>
+              {i === 0 && urls.length > 1 && <Badge tone="gray">대표</Badge>}
+            </span>
+            {i === 0 && (
+              <Button
+                size="sm"
+                variant="plain"
+                icon={<Pencil size={14} />}
+                onClick={() => {
+                  setValue(urls);
+                  setEditing(true);
+                }}
+              >
+                수정
+              </Button>
+            )}
+          </div>
+          <CloudflareLine slug={app.slug} s={cf.data?.hosts?.find((h) => h.url === u)} reload={cf.reload} />
+        </div>
+      ))}
     </div>
   ) : (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <p className="min-w-0 flex-1 text-footnote text-muted">
         {app.port ? 'cloudflared 터널의 서비스 주소를 아래 주소로 지정하고, 연결한 도메인을 적어 두면 여기와 앱 목록에 링크로 나옵니다.' : '연결한 도메인을 적어 두면 여기와 앱 목록에 링크로 나옵니다.'}
       </p>
-      <Button size="sm" variant="secondary" icon={<Plus size={14} />} onClick={() => setEditing(true)}>
+      <Button
+        size="sm"
+        variant="secondary"
+        icon={<Plus size={14} />}
+        onClick={() => {
+          setValue([]);
+          setEditing(true);
+        }}
+      >
         공개 주소 추가
       </Button>
     </div>

@@ -64,3 +64,25 @@ Routes:
 
 ## Tests (server/test/cloudflare.test.ts, node --test)
 parseTunnelToken (valid, garbage), upsertIngress (insert before catch-all, replace same host, keep other rules and originRequest, no catch-all), removeIngress, zoneCandidates, hostnameOf; publish/unpublish against a local stub HTTP server via HRONE_CF_API (DNS conflict → no PUT made; existing tunnel CNAME → no POST; locally managed → 409).
+
+## 여러 주소 (2026-12-18)
+
+### Decision
+- `AppConfig.publicUrls: string[]`, ordered; first = 대표 주소. `publicUrl` is kept as a mirror of `publicUrls[0] ?? ''` for older panels and lists.
+- Lazy migration: reconciled on read in `toApp()`, written on the next save. No schema bump, no SQL rewrite.
+- Cloudflare work is driven by the diff of old vs new host sets. Added hosts (all hosts if the port changed) are published one by one BEFORE save. On failure, revert exactly what this request changed. Then save. Removed hosts are unpublished after save; failures are warnings.
+- Revert never deletes a hand-made rule the request adopted: `publishWith` reports what it actually changed.
+
+### Data model / validation
+- `server/lib/publicurls.ts` (pure). `normPublicUrl`: trim, max 300 chars, strip trailing `/`, prepend `https://` if no scheme.
+- `storedPublicUrls` (read path, never throws): no list → `[publicUrl]`; else normalize, drop empty, dedupe by host. If `publicUrl` differs from list[0] (older panel edit), it replaces list[0].
+- `resolvePublicUrls` (write path): `publicUrls` wins if it changed; else a changed `publicUrl` replaces the primary; else unchanged. Validate only when changed: bad format → 400, same host twice (case-insensitive) → 400, more than 10 → 400.
+- No cross-app uniqueness check; `checkTakeover` already covers it.
+
+### CONTRACT
+- GET `/api/apps`, GET `/api/apps/:slug`: summary adds `publicUrls`; `publicUrl` = primary or ''.
+- PATCH `/api/apps/:slug`: `config.publicUrls` (legacy `config.publicUrl` replaces the primary only). 200 adds `cloudflare: 'published'|'removed'|null`, `published[]`, `removed[]`, `warnings[]`. Validation or Cloudflare error → nothing saved, Cloudflare reverted.
+- POST `/api/apps`: accepts `publicUrls`; each host is published independently. Failures go to `cloudflareError`, joined with ' / ', each prefixed by its host.
+- GET `/api/apps/:slug/cloudflare`: existing primary fields unchanged, plus `url` and `hosts[]` (same shape + `url`, list order). Primary fields == `hosts[0]`. Empty → `hosts: []`, `url: ''`. Errors per host, never thrown.
+- POST `/api/apps/:slug/cloudflare/sync`: body `{hostname?}`. Without it, every host in order; stops at first failure; no revert.
+- Terminate unpublishes every host best-effort.

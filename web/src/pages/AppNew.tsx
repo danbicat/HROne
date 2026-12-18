@@ -1,6 +1,7 @@
 import { ArrowRight, Check, CircleAlert, GitBranch, Lock, Rocket, Unlock } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Badge, Button, Card, CopyField, Disclosure, Field, IconTile, List, Notice, PageHeader, Row, SectionHeader, Segmented, Toggle, cx, toast } from '../components/ui';
+import { PublicUrlsInput, cleanUrls, hasDupes } from '../components/shared';
 import { api, errorText } from '../lib/api';
 import { josa } from '../lib/format';
 import { Link, navigate, useTitle } from '../lib/router';
@@ -98,7 +99,7 @@ export function AppNew() {
   const [releaseCmd, setReleaseCmd] = useState('');
   const [port, setPort] = useState('');
   const [healthPath, setHealthPath] = useState('');
-  const [publicUrl, setPublicUrl] = useState('');
+  const [publicUrls, setPublicUrls] = useState<string[]>([]);
   const cfToken = useApi<{ cloudflareTokenSet: boolean }>('/api/settings');
   const [pollSec, setPollSec] = useState<number | null>(null);
   const [autostart, setAutostart] = useState(true);
@@ -199,7 +200,7 @@ export function AppNew() {
           releaseCmd,
           port: port ? Number(port) : null,
           healthPath,
-          publicUrl,
+          publicUrls: cleanUrls(publicUrls),
           deployMode: mode,
           deployDelaySec: delayUnit === 'min' ? delay * 60 : delay,
           pollEnabled: poll > 0,
@@ -234,7 +235,9 @@ export function AppNew() {
           ? '고급 설정의 앱 ID 를 확인하세요 (영문 소문자로 시작, 2~24자).'
           : taken.has(slug)
             ? `앱 ID ${josa(slug, '은', '는')} 이미 있습니다. 고급 설정에서 바꾸세요.`
-            : null;
+            : hasDupes(publicUrls)
+              ? '공개 주소에 같은 주소가 두 번 들어 있습니다.'
+              : null;
 
   const pickRepo = (r: { fullName: string; private: boolean; defaultBranch: string }) => {
     const a: Auth = r.private ? 'token' : 'none';
@@ -533,8 +536,8 @@ export function AppNew() {
                     </Field>
                   </div>
                   <div className="grid gap-5 sm:grid-cols-2">
-                    <Field label="공개 주소" hint={cfToken.data?.cloudflareTokenSet ? 'Cloudflare 토큰이 있어 이 주소를 자동으로 연결합니다' : 'cloudflared 로 연결한 도메인 (링크 표시용)'}>
-                      <input className="input" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value)} placeholder="https://app.example.com" />
+                    <Field className="sm:col-span-2" label="공개 주소" hint={cfToken.data?.cloudflareTokenSet ? 'Cloudflare 토큰이 있어 이 주소를 자동으로 연결합니다' : 'cloudflared 로 연결한 도메인 (링크 표시용)'}>
+                      <PublicUrlsInput value={publicUrls} onChange={setPublicUrls} idPrefix="new-public-url" />
                     </Field>
                     <Field label="디스코드 웹후크" hint="비우면 설정의 기본 웹후크">
                       <input className="input mono" value={discord} onChange={(e) => setDiscord(e.target.value)} placeholder="https://discord.com/api/webhooks/..." />

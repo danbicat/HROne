@@ -7,6 +7,7 @@ import { bus } from '../lib/events.ts';
 import { run, tryRun } from '../lib/exec.ts';
 import { errMsg, log } from '../lib/log.ts';
 import { appDataDir, appDir, appUser, PATHS, UNIT } from '../lib/paths.ts';
+import { resolvePublicUrls, storedPublicUrls } from '../lib/publicurls.ts';
 import { DEFAULT_NOTIFY, NO_LIMITS, settings } from '../lib/settings.ts';
 import type { App, AppConfig, AppRow, AppSecrets, EnvVar } from '../lib/types.ts';
 import { assertSlug, clampInt, HttpError, KeyedMutex, rmrf, writeFileIfChanged } from '../lib/util.ts';
@@ -54,6 +55,7 @@ export function defaultConfig(): AppConfig {
     allowInstallScripts: true,
     port: null,
     publicUrl: '',
+    publicUrls: [],
     writeDotenv: false,
     deployMode: 'auto',
     deployDelaySec: 60,
@@ -79,11 +81,15 @@ export function toApp(row: AppRow): App {
   const { config, env_enc: _e, secrets_enc: _s, ...rest } = row;
   const base = defaultConfig();
   const parsed = JSON.parse(config) as Partial<AppConfig>;
+  // 공개 주소 목록은 읽을 때 맞춘다 (예전에 저장된 행은 publicUrl 하나뿐). 다음 저장 때 같이 기록된다
+  const publicUrls = storedPublicUrls(parsed.publicUrl, parsed.publicUrls);
   return {
     ...rest,
     config: {
       ...base,
       ...parsed,
+      publicUrls,
+      publicUrl: publicUrls[0] ?? '',
       resources: { ...NO_LIMITS, ...parsed.resources },
       notify: { ...DEFAULT_NOTIFY, ...parsed.notify },
       backup: { ...base.backup, ...parsed.backup },
@@ -201,7 +207,8 @@ export function normalizeConfig(input: Partial<AppConfig>, base: AppConfig): App
   c.installAlways = !!c.installAlways;
   c.allowInstallScripts = c.allowInstallScripts !== false;
   c.port = c.port === null || c.port === undefined || (c.port as unknown) === '' ? null : clampInt(c.port, 1024, 65535, 3000);
-  c.publicUrl = str(c.publicUrl, 300);
+  c.publicUrls = resolvePublicUrls(input, base);
+  c.publicUrl = c.publicUrls[0] ?? '';
   c.writeDotenv = !!c.writeDotenv;
   if (!['auto', 'delay', 'manual'].includes(c.deployMode)) c.deployMode = 'auto';
   c.deployDelaySec = clampInt(c.deployDelaySec, 1, 7 * 86400, 60);

@@ -38,7 +38,10 @@ export interface AppConfig {
   /** npm 11 / pnpm 10 은 의존성 설치 스크립트를 기본으로 막는다. true 면 예전처럼 실행 (sharp, bcrypt 등 네이티브 모듈) */
   allowInstallScripts: boolean;
   port: number | null;
+  /** 대표 공개 주소 (publicUrls[0] 의 복사본, 없으면 ''). 예전 화면과 목록 호환용 */
   publicUrl: string;
+  /** 공개 주소 목록 (순서 있음, 첫 번째가 대표) */
+  publicUrls: string[];
   writeDotenv: boolean;
   deployMode: DeployMode;
   deployDelaySec: number;
